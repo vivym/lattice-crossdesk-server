@@ -30,6 +30,7 @@
 #include "presence_manager.h"
 #include "resource_monitor.h"
 #include "retention_policy.h"
+#include "server_config.h"
 #include "session_recovery.h"
 #include "credential_queue.h"
 #include "signal_negotiation.h"
@@ -52,7 +53,11 @@ typedef websocketpp::lib::shared_ptr<websocketpp::lib::asio::ssl::context>
 
 class SignalServer {
  public:
+  // Resolves every path from the environment (see server_config.h).
   SignalServer();
+  SignalServer(const crossdesk::config::Options& options);
+  // Compatibility overload for tests: certificates keep the historical
+  // api.crossdesk.cn file names inside certs_dir.
   SignalServer(uint16_t port, std::string certs_dir, std::string db_path);
   ~SignalServer();
 
@@ -162,7 +167,8 @@ class SignalServer {
 
   server server_;
   uint16_t port_;
-  std::string certs_dir_;
+  std::string tls_cert_path_;
+  std::string tls_key_path_;
   // Only the network thread touches the endpoint and the connection map.
   std::map<websocketpp::connection_hdl, std::shared_ptr<ConnectionState>,
            std::owner_less<websocketpp::connection_hdl>>
