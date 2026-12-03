@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "log.h"
+#include "ticket_verifier.h"
 
 namespace {
 
@@ -40,7 +41,10 @@ bool ValidDeviceCredentials(const std::string& device_id,
                             const std::string& password) {
   // SQLite binds IDs as C strings. Reject embedded NULs to prevent multiple
   // limiter keys from authenticating against the same database device.
-  return device_id.size() <= 128 && password.size() <= 256 &&
+  // 票据（JWT）长度远超 6 位口令，单独放宽上限；普通口令仍限制 256。
+  const size_t password_limit =
+      crossdesk::ticket::LooksLikeTicket(password) ? 4096 : 256;
+  return device_id.size() <= 128 && password.size() <= password_limit &&
          device_id.find('\0') == std::string::npos &&
          password.find('\0') == std::string::npos;
 }
@@ -236,6 +240,15 @@ void SignalNegotiation::AuthenticateDevice(
        controller, source_key, pair_key, failure, bind_login_key, operation,
        on_verified = std::move(on_verified)]() -> std::function<void()> {
         std::optional<DevicePasswordRecord> verified;
+        // 票据优先：JWT 走验签 + 声明 + jti；否则回退设备口令。
+        bool ticket_ok = false;
+        if (crossdesk::ticket::LooksLikeTicket(password)) {
+          std::string ticket_reason;
+          ticket_ok = crossdesk::ticket::Verify(password, device_id, &ticket_reason);
+          if (!ticket_ok) {
+            LOG_WARN("Ticket rejected for [{}]: {}", device_id, ticket_reason);
+          }
+        }
         const auto manual = device_db_manager_->PasswordRiskDelay(source_address, controller);
         DeviceAuthLimiter::Result result{false, manual.value_or(1)};
         if (manual && *manual == 0)
@@ -244,6 +257,7 @@ void SignalNegotiation::AuthenticateDevice(
               return verified.has_value();
             }, operation);
         return [this, hdl, source_address, device_id, controller, record, identity, verified, result,
+                ticket_ok,
                 unavailable = !manual,
                 failure = failure, on_verified, bind_login_key]() mutable {
           if (hdl.expired() ||
@@ -257,7 +271,10 @@ void SignalNegotiation::AuthenticateDevice(
               unavailable = !current;
             }
           }
-          if (result.authenticated && record && verified &&
+          if (ticket_ok) {
+            LOG_INFO("Ticket accepted for device [{}]", device_id);
+            on_verified();
+          } else if (result.authenticated && record && verified &&
               device_db_manager_->CommitPassword(device_id, *record,
                                                  *verified) &&
               (bind_login_key.empty() || device_db_manager_->BindLoginPublicKey(
@@ -735,6 +752,10 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
     transmission_id = transmission_id_pwd;
     password = "";
   }
+
+  LOG_INFO("join_transmission: transmission=[{}] pwd_len={} jwt={}", transmission_id,
+           password.size(),
+           crossdesk::ticket::LooksLikeTicket(password));
 
   std::string user_id;
   if (!GetStringField(j, "user_id", user_id) || user_id.empty()) {
