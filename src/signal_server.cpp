@@ -118,21 +118,42 @@ void RestorePersistedRemoteControlSessions(
   }
 }
 
+// Test helper: keeps the historical fixed certificate names for a certs
+// directory that was prepared by the integration fixtures.
+crossdesk::config::Options LegacyOptions(uint16_t port, std::string certs_dir,
+                                         std::string db_path) {
+  crossdesk::config::Options options;
+  options.port = port;
+  options.certs_dir = std::move(certs_dir);
+  options.tls_server_name = crossdesk::config::kDefaultTlsServerName;
+  options.tls_cert = crossdesk::config::JoinPath(
+      options.certs_dir, options.tls_server_name + "_bundle.crt");
+  options.tls_key = crossdesk::config::JoinPath(
+      options.certs_dir, options.tls_server_name + ".key");
+  options.db_path = std::move(db_path);
+  return options;
+}
+
 }  // namespace
 
 SignalServer::SignalServer()
-    : SignalServer(9090, "/var/lib/crossdesk/certs",
-                   "/var/lib/crossdesk/db/crossdesk-server.db") {}
+    : SignalServer(crossdesk::config::OptionsFromEnvironment()) {}
 
 SignalServer::SignalServer(uint16_t port, std::string certs_dir,
                            std::string db_path)
-    : port_(port), certs_dir_(std::move(certs_dir)),
+    : SignalServer(LegacyOptions(port, std::move(certs_dir),
+                                 std::move(db_path))) {}
+
+SignalServer::SignalServer(const crossdesk::config::Options& options)
+    : port_(options.port), tls_cert_path_(options.tls_cert),
+      tls_key_path_(options.tls_key),
       announcement_interval_ms_(
           EnvMillis("CROSSDESK_ANNOUNCEMENT_INTERVAL_MS", 250, 10, 60000)) {
+  const std::string& db_path = options.db_path;
   LOG_INFO(
-      "Starting CrossDesk Signaling Server on port {}, certs_dir: {}, "
-      "db_path: {}",
-      port_, certs_dir_, db_path);
+      "Starting CrossDesk Signaling Server on port {}, tls_cert: {}, "
+      "tls_key: {}, db_path: {}",
+      port_, tls_cert_path_, tls_key_path_, db_path);
 
   DevicePassword::CheckSupport();
   credential_worker_count_ = EnvMillis("CROSSDESK_AUTH_WORKERS", 2, 1, 32);
@@ -297,8 +318,8 @@ context_ptr SignalServer::OnTlsInit(websocketpp::connection_hdl) {
 }
 
 void SignalServer::ReloadTlsContext() {
-  const auto cert = certs_dir_ + "/api.crossdesk.cn_bundle.crt";
-  const auto key = certs_dir_ + "/api.crossdesk.cn.key";
+  const auto& cert = tls_cert_path_;
+  const auto& key = tls_key_path_;
   auto stamp = [](const std::string& path) {
     return std::to_string(
                std::chrono::duration_cast<std::chrono::nanoseconds>(

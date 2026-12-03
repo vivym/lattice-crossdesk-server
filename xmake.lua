@@ -138,6 +138,12 @@ target("turn_credentials_test")
     add_files("tests/turn_credentials_test.cpp")
     add_includedirs("src")
 
+target("server_config_test")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/server_config_test.cpp")
+    add_includedirs("src")
+
 target("admin_auth_test")
     set_kind("binary")
     set_default(false)
