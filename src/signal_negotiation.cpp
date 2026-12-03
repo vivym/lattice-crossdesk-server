@@ -41,12 +41,17 @@ bool ValidDeviceCredentials(const std::string& device_id,
                             const std::string& password) {
   // SQLite binds IDs as C strings. Reject embedded NULs to prevent multiple
   // limiter keys from authenticating against the same database device.
-  // 票据（JWT）长度远超 6 位口令，单独放宽上限；普通口令仍限制 256。
-  const size_t password_limit =
-      crossdesk::ticket::LooksLikeTicket(password) ? 4096 : 256;
-  return device_id.size() <= 128 && password.size() <= password_limit &&
+  // 口令字段只承载设备登录等非远程连接流程的口令（契约 ticket.md §3），
+  // 不再承载票据，因此恢复常规长度上限；ticket 是独立的 8KB 字段。
+  return device_id.size() <= 128 && password.size() <= 256 &&
          device_id.find('\0') == std::string::npos &&
          password.find('\0') == std::string::npos;
+}
+
+// ALLOW_PASSWORD_JOIN=1 只是应急实验开关：生产构建不设置，默认 ticket-only。
+bool PasswordJoinAllowed() {
+  const char* value = std::getenv("ALLOW_PASSWORD_JOIN");
+  return value != nullptr && std::string(value) == "1";
 }
 
 bool CopyOptionalIceUfrag(const json& source, json& destination) {
@@ -240,15 +245,6 @@ void SignalNegotiation::AuthenticateDevice(
        controller, source_key, pair_key, failure, bind_login_key, operation,
        on_verified = std::move(on_verified)]() -> std::function<void()> {
         std::optional<DevicePasswordRecord> verified;
-        // 票据优先：JWT 走验签 + 声明 + jti；否则回退设备口令。
-        bool ticket_ok = false;
-        if (crossdesk::ticket::LooksLikeTicket(password)) {
-          std::string ticket_reason;
-          ticket_ok = crossdesk::ticket::Verify(password, device_id, &ticket_reason);
-          if (!ticket_ok) {
-            LOG_WARN("Ticket rejected for [{}]: {}", device_id, ticket_reason);
-          }
-        }
         const auto manual = device_db_manager_->PasswordRiskDelay(source_address, controller);
         DeviceAuthLimiter::Result result{false, manual.value_or(1)};
         if (manual && *manual == 0)
@@ -257,7 +253,6 @@ void SignalNegotiation::AuthenticateDevice(
               return verified.has_value();
             }, operation);
         return [this, hdl, source_address, device_id, controller, record, identity, verified, result,
-                ticket_ok,
                 unavailable = !manual,
                 failure = failure, on_verified, bind_login_key]() mutable {
           if (hdl.expired() ||
@@ -271,10 +266,7 @@ void SignalNegotiation::AuthenticateDevice(
               unavailable = !current;
             }
           }
-          if (ticket_ok) {
-            LOG_INFO("Ticket accepted for device [{}]", device_id);
-            on_verified();
-          } else if (result.authenticated && record && verified &&
+          if (result.authenticated && record && verified &&
               device_db_manager_->CommitPassword(device_id, *record,
                                                  *verified) &&
               (bind_login_key.empty() || device_db_manager_->BindLoginPublicKey(
@@ -735,27 +727,21 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
                                           const json& j,
                                           const std::string& source_address,
                                           const CredentialDispatch& dispatch) {
-  std::string transmission_id_pwd;
-  if (!GetStringField(j, "transmission_id", transmission_id_pwd)) {
+  std::string transmission_id_field;
+  if (!GetStringField(j, "transmission_id", transmission_id_field)) {
     LOG_ERROR("join_transmission missing or invalid field: transmission_id");
     return false;
   }
 
-  std::string transmission_id;
+  // ticket.md §3：票据走独立字段。transmission_id 中的 "@password" 只保留给
+  // ALLOW_PASSWORD_JOIN=1 实验开关下的旧客户端口令路径。
+  std::string transmission_id = transmission_id_field;
   std::string password;
-
-  if (transmission_id_pwd.find("@") != std::string::npos) {
-    transmission_id =
-        transmission_id_pwd.substr(0, transmission_id_pwd.find("@"));
-    password = transmission_id_pwd.substr(transmission_id_pwd.find("@") + 1);
-  } else {
-    transmission_id = transmission_id_pwd;
-    password = "";
+  if (const auto at = transmission_id_field.find('@');
+      at != std::string::npos) {
+    transmission_id = transmission_id_field.substr(0, at);
+    password = transmission_id_field.substr(at + 1);
   }
-
-  LOG_INFO("join_transmission: transmission=[{}] pwd_len={} jwt={}", transmission_id,
-           password.size(),
-           crossdesk::ticket::LooksLikeTicket(password));
 
   std::string user_id;
   if (!GetStringField(j, "user_id", user_id) || user_id.empty()) {
@@ -767,16 +753,45 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
                   {"transmission_id", transmission_id},
                   {"status", "failed"}};
 
-  // 生产模式：只接受短时票据，拒绝 6 位口令回退
-  if (const char* ticket_only = std::getenv("CROSSDESK_TICKET_ONLY");
-      ticket_only != nullptr && std::string(ticket_only) == "1" &&
-      !crossdesk::ticket::LooksLikeTicket(password)) {
+  // 契约 §3：ticket 是独立的 8KB 字段（不再塞进 password）；类型不合法直接
+  // 拒绝，缺失留给 verifier 统一映射成客户端可见错误码。
+  std::string ticket;
+  if (j.contains("ticket")) {
+    if (!GetStringField(j, "ticket", ticket) || ticket.empty()) {
+      SetFailure(failure, "TICKET_INVALID", "Invalid ticket");
+      LOG_WARN(
+          "join_transmission rejected: malformed ticket field transmission={} "
+          "user={}",
+          transmission_id, user_id);
+      send_msg_(hdl, failure);
+      return true;
+    }
+  }
+  // PoP 证据：类型不合法按缺失处理（verifier 返回 CNF_MISSING），cnf_ts 的
+  // ±60s 窗口在 verifier 里校验。
+  std::string cnf_sig;
+  if (const auto field = j.find("cnf_sig");
+      field != j.end() && field->is_string())
+    cnf_sig = field->get<std::string>();
+  int64_t cnf_ts = 0;
+  if (const auto field = j.find("cnf_ts");
+      field != j.end() && field->is_number_integer())
+    cnf_ts = field->get<int64_t>();
+
+  const bool ticket_join = !ticket.empty();
+  // 默认 ticket-only（契约 §5 第 1 步）：没有 ticket 字段就拒绝口令 join。
+  // 生产构建不提供口令回退；ALLOW_PASSWORD_JOIN=1 只是应急实验开关。
+  if (!ticket_join && !PasswordJoinAllowed()) {
     SetFailure(failure, "TICKET_REQUIRED", "Ticket required");
-    LOG_WARN("Rejected password join for [{}]: ticket required",
-             transmission_id);
+    LOG_WARN(
+        "join_transmission rejected: ticket required transmission={} user={} "
+        "legacy_password={} legacy_jwt_password={}",
+        transmission_id, user_id, !password.empty(),
+        crossdesk::ticket::LooksLikeTicket(password));
     send_msg_(hdl, failure);
     return true;
   }
+
   if (hdl.expired() || transmission_manager_->GetUserId(hdl) != user_id) {
     SetFailure(failure, "NOT_AUTHENTICATED", "Not authenticated");
     send_msg_(hdl, failure);
@@ -807,6 +822,49 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
       return true;
     }
   }
+
+  if (ticket_join) {
+    // ticket 优先：RS256 验签、cnf/PoP 与 jti 去重放到 credential worker
+    // （有界并发 + 按来源限流），不在应用线程做 RSA/Ed25519 运算。
+    RunCredentialWork(
+        hdl, source_address, failure,
+        [this, hdl, transmission_id, user_id, request_id, ticket, cnf_sig,
+         cnf_ts, failure]() -> std::function<void()> {
+          crossdesk::ticket::PopProof proof;
+          proof.cnf_sig = cnf_sig;
+          proof.cnf_ts = cnf_ts;
+          const auto result =
+              crossdesk::ticket::Verify(ticket, transmission_id, proof);
+          return [this, hdl, transmission_id, user_id, request_id, result,
+                  failure]() mutable {
+            if (hdl.expired() ||
+                transmission_manager_->GetUserId(hdl) != user_id)
+              return;
+            if (!result.ok()) {
+              const char* code = crossdesk::ticket::ErrorCode(result.error);
+              SetFailure(failure, code, "Ticket verification failed");
+              // 契约 §5：客户端只拿粗粒度错误码，细分原因只进服务端日志。
+              LOG_WARN(
+                  "join_transmission rejected: transmission={} user={} "
+                  "code={} reason={} jti={} machine={} sid={}",
+                  transmission_id, user_id, code, result.reason, result.jti,
+                  result.machine, result.sid);
+              send_msg_(hdl, failure);
+              return;
+            }
+            LOG_INFO(
+                "join_transmission accepted: transmission={} user={} sub={} "
+                "jti={} sid={} machine={}",
+                transmission_id, user_id, result.user_id, result.jti,
+                result.sid, result.machine);
+            FinishJoin(hdl, transmission_id, user_id, request_id, true, failure);
+          };
+        },
+        dispatch);
+    return true;
+  }
+
+  // ALLOW_PASSWORD_JOIN=1：旧客户端口令路径（实验，仅用于应急回滚）。
   if (password.empty() && ValidDeviceCredentials(transmission_id, password)) {
     // Older desktops probe with ID@ to open their password dialog. This is
     // not a password guess: never read the target record, spend a credential
@@ -818,55 +876,64 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
   AuthenticateDevice(
       hdl, source_address, transmission_id, password, failure,
       DeviceAuthLimiter::Operation::RemoteConnection, dispatch,
-      [this, hdl, transmission_id, user_id, request_id] {
-        std::string host_id =
-            transmission_manager_->GetHostIdOfTransmission(transmission_id);
-        websocketpp::connection_hdl host_hdl =
-            transmission_manager_->GetWsHandle(host_id);
-
-        if (host_id.empty() || host_hdl.expired()) {
-          LOG_WARN("Remote [{}] is unavailable, cannot join transmission",
-                   transmission_id.c_str());
-          json message = {{"type", "user_join_transmission"},
-                          {"transmission_id", transmission_id},
-                          {"status", "failed"}};
-          SetFailure(message, "REMOTE_UNAVAILABLE", "Remote unavailable");
-          send_msg_(hdl, message);
-          return;
-        }
-
-        const DeliveryKey key{transmission_id, user_id};
-        if (!transmission_manager_->BindGuestToTransmission(
-                user_id, transmission_id, hdl)) {
-          LOG_WARN("Reject connection request without a valid guest binding");
-          return;
-        }
-
-        // Also confirm an existing legacy routing entry restored at startup;
-        // binding that entry does not emit a new session callback.
-        std::string generation;
-        device_db_manager_->StartRemoteControlSession(transmission_id, host_id,
-                                                      user_id, &generation);
-
-        json message = {{"type", "user_join_transmission"},
-                        {"transmission_id", transmission_id},
-                        {"user_id", user_id},
-                        {"status", "success"}};
-
-        deliveries_.erase(key);
-        if (!request_id.empty()) {
-          const auto id = std::to_string(++delivery_sequence_);
-          deliveries_.emplace(key, Delivery{hdl, host_hdl, request_id, id,
-                                             std::chrono::steady_clock::now()});
-          message["delivery_id"] = id;
-        }
-        if (!generation.empty()) message["route_generation"] = generation;
-        if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
-        AddConnectionIceConfig(message, host_id);
-        send_msg_(host_hdl, message);
+      [this, hdl, transmission_id, user_id, request_id, failure] {
+        FinishJoin(hdl, transmission_id, user_id, request_id, false, failure);
       });
 
   return true;
+}
+
+// 票据或口令认证通过后的 join 收尾：绑定 guest、登记会话并通知 host。
+// ticket 通过后按"已认证设备"处理，不再比对设备口令（契约 §5）。
+void SignalNegotiation::FinishJoin(websocketpp::connection_hdl hdl,
+                                   const std::string& transmission_id,
+                                   const std::string& user_id,
+                                   const std::string& request_id,
+                                   bool ticket_join, json failure) {
+  std::string host_id =
+      transmission_manager_->GetHostIdOfTransmission(transmission_id);
+  websocketpp::connection_hdl host_hdl =
+      transmission_manager_->GetWsHandle(host_id);
+
+  if (host_id.empty() || host_hdl.expired()) {
+    LOG_WARN("Remote [{}] is unavailable, cannot join transmission",
+             transmission_id.c_str());
+    SetFailure(failure, "REMOTE_UNAVAILABLE", "Remote unavailable");
+    send_msg_(hdl, failure);
+    return;
+  }
+
+  const DeliveryKey key{transmission_id, user_id};
+  if (!transmission_manager_->BindGuestToTransmission(user_id, transmission_id,
+                                                      hdl)) {
+    LOG_WARN("Reject connection request without a valid guest binding");
+    return;
+  }
+  LOG_INFO("join_transmission bound: transmission={} user={} via={}",
+           transmission_id, user_id, ticket_join ? "ticket" : "password");
+
+  // Also confirm an existing legacy routing entry restored at startup;
+  // binding that entry does not emit a new session callback.
+  std::string generation;
+  device_db_manager_->StartRemoteControlSession(transmission_id, host_id,
+                                                user_id, &generation);
+
+  json message = {{"type", "user_join_transmission"},
+                  {"transmission_id", transmission_id},
+                  {"user_id", user_id},
+                  {"status", "success"}};
+
+  deliveries_.erase(key);
+  if (!request_id.empty()) {
+    const auto id = std::to_string(++delivery_sequence_);
+    deliveries_.emplace(key, Delivery{hdl, host_hdl, request_id, id,
+                                      std::chrono::steady_clock::now()});
+    message["delivery_id"] = id;
+  }
+  if (!generation.empty()) message["route_generation"] = generation;
+  if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
+  AddConnectionIceConfig(message, host_id);
+  send_msg_(host_hdl, message);
 }
 
 bool SignalNegotiation::ConfirmDelivery(const DeliveryKey& key,

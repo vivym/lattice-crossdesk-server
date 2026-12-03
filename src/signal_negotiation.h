@@ -121,6 +121,12 @@ class SignalNegotiation {
                          const std::string& source_address, json failure,
                          CredentialWork work,
                          const CredentialDispatch& dispatch);
+  // Join 收尾：票据或口令认证通过后绑定 guest、登记会话并通知 host。
+  // ticket_join 只用于结构化日志里的认证来源。
+  void FinishJoin(websocketpp::connection_hdl hdl,
+                  const std::string& transmission_id,
+                  const std::string& user_id, const std::string& request_id,
+                  bool ticket_join, json failure);
 
   std::shared_ptr<TransmissionManager> transmission_manager_;
   DeviceDBManager* device_db_manager_;
