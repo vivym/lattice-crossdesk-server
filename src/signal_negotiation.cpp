@@ -766,6 +766,17 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
   json failure = {{"type", "user_join_transmission"},
                   {"transmission_id", transmission_id},
                   {"status", "failed"}};
+
+  // 生产模式：只接受短时票据，拒绝 6 位口令回退
+  if (const char* ticket_only = std::getenv("CROSSDESK_TICKET_ONLY");
+      ticket_only != nullptr && std::string(ticket_only) == "1" &&
+      !crossdesk::ticket::LooksLikeTicket(password)) {
+    SetFailure(failure, "TICKET_REQUIRED", "Ticket required");
+    LOG_WARN("Rejected password join for [{}]: ticket required",
+             transmission_id);
+    send_msg_(hdl, failure);
+    return true;
+  }
   if (hdl.expired() || transmission_manager_->GetUserId(hdl) != user_id) {
     SetFailure(failure, "NOT_AUTHENTICATED", "Not authenticated");
     send_msg_(hdl, failure);
