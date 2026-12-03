@@ -2,7 +2,7 @@
 
 [Project overview](../README_EN.md) · [中文](DEPLOYMENT.md)
 
-[Run services](#run-services) · [ICE endpoints](#ice) · [Certificates and clients](#clients) · [Status API](#stats) · [Build](#build)
+[Run services](#run-services) · [Ticket verification](#ticket) · [ICE endpoints](#ice) · [Certificates and clients](#clients) · [Status API](#stats) · [Build](#build)
 
 ## Run services
 
@@ -25,15 +25,18 @@ Complete these values in a text editor and replace every example address. Public
 | Variable | Purpose / default |
 | --- | --- |
 | `CROSSDESK_IMAGE` | Fixed release tag matching the deployment files |
-| `EXTERNAL_IP` | Public IP used for the default TURN endpoint and generated certificate |
+| `EXTERNAL_IP` | Public IP used for the default TURN endpoint, the firewall, and the default generated-certificate SAN |
 | `INTERNAL_IP` | Local interface IP used by Coturn for listening and relaying |
 | `CROSSDESK_SERVER_PORT` | Shared WSS / HTTPS port; Compose defaults to `9099` |
 | `COTURN_PORT` | STUN / TURN port; defaults to `3478` |
-| `MIN_PORT` / `MAX_PORT` | TURN media port range; defaults to `50000`–`60000` |
+| `MIN_PORT` / `MAX_PORT` | TURN media port range; defaults to `20000`–`21999`, outside the kernel ephemeral range (`ip_local_port_range`, usually `32768`–`60999`) |
 | `COTURN_AUTH_SECRET` | Signing secret shared by signaling and Coturn; never enter it in clients |
 | `COTURN_STATELESS_NONCE_SECRET` | Separately generated, persistent nonce secret |
-| `CROSSDESK_DATA_DIR` | Host data/certificate directory; defaults to `/var/lib/crossdesk` |
-| `CROSSDESK_LOG_DIR` | Host application-log directory; defaults to `/var/log/crossdesk` |
+| `CROSSDESK_DATA_DIR` | Host data/certificate directory, default `/var/lib/crossdesk`; Compose mounts it at the same path in the container |
+| `CROSSDESK_LOG_DIR` | Host application-log directory, default `/var/log/crossdesk`; Compose mounts it at the same path in the container |
+| `CROSSDESK_TLS_SERVER_NAME` | Certificate name, default `api.crossdesk.cn`; both the server and Coturn derive certificate/key file names from it |
+| `CROSSDESK_TLS_CERT` / `CROSSDESK_TLS_KEY` | Explicit in-container certificate-chain / private-key paths; empty derives them from the certificate name, and setting them disables automatic generation |
+| `CROSSDESK_TLS_SAN` | subjectAltName list used when generating a certificate; empty keeps the historical `IP:<EXTERNAL_IP>` |
 
 Run the following twice and use the two different outputs for the two secret fields above:
 
@@ -43,6 +46,10 @@ openssl rand -hex 32
 ```
 
 Optional `COTURN_PUBLIC_HOST` advertises a separate TURN hostname/IP; an empty value uses `EXTERNAL_IP`. `COTURN_CREDENTIAL_TTL_SECONDS` defaults to `3600` seconds, with a range of `60`–`86400`. `COTURN_LOG_LEVEL` defaults to `warning`, and `COTURN_MEMORY_LIMIT` to `512m`. See the [environment example](../.env.example) for all options.
+
+In Compose deployments the data and log directories are **host** paths; inside the container they stay fixed at `/var/lib/crossdesk` and `/var/log/crossdesk` (mapped by the volumes). The image entrypoint also accepts `CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` as **in-container** path overrides (defaults keep the old values) for direct `docker run` without Compose. When running the binary directly, the same variables override the data and log paths.
+
+`CROSSDESK_TLS_SERVER_NAME` determines the certificate file names (`<name>_bundle.crt`, `<name>.key`, `<name>_root.crt`), and Coturn reads the same names from its `/certs` mount. On first startup without certificates the container generates a self-signed set from `EXTERNAL_IP`; by default it contains only `IP:<EXTERNAL_IP>` as a SAN. When clients use a DNS name, set `CROSSDESK_TLS_SAN` (for example `DNS:signal.example.com,IP:203.0.113.10`) or provide a CA-issued certificate chain and key. Existing certificates are never overwritten; see [Certificates and client setup](#clients).
 
 The signaling server issues temporary TURN usernames/passwords during client login and session negotiation. Keep server shared secrets out of clients and Web pages. Check client compatibility when upgrading the server.
 
@@ -54,7 +61,7 @@ Allow these ports through the host firewall and cloud security group:
 | --- | --- | --- |
 | `CROSSDESK_SERVER_PORT`, default `9099` | TCP | WSS, status API, and admin dashboard |
 | `COTURN_PORT`, default `3478` | TCP / UDP | STUN / TURN |
-| `MIN_PORT`–`MAX_PORT`, default `50000`–`60000` | UDP | TURN media relay |
+| `MIN_PORT`–`MAX_PORT`, default `20000`–`21999` | UDP | TURN media relay |
 
 After saving `.env`, run:
 
@@ -65,7 +72,7 @@ sudo docker compose up -d --no-build
 sudo docker compose ps
 ```
 
-`crossdesk_server` creates its certificate and database on first startup; `crossdesk_coturn` waits for the certificate files. The Compose health check only verifies that the key/certificate files exist. Also verify the status API below and an actual client connection.
+`crossdesk_server` creates its certificate and database on first startup; existing certificates are reused and never overwritten. `crossdesk_coturn` waits for the certificate files. The Compose health check inspects the paths the service actually loads: `CROSSDESK_TLS_CERT` / `CROSSDESK_TLS_KEY` when set, otherwise `<data dir>/certs/<name>_bundle.crt` and `<name>.key`. The health check only verifies the files exist; also verify the status API below and an actual client connection.
 
 All connection examples below use the Compose default, **9099**. If you change it, update subsequent URLs and client settings as well. Running the binary directly without a port argument defaults to **9090**.
 
@@ -76,6 +83,36 @@ The default configuration denies relay traffic to the three private IPv4 ranges 
 If TURN must reach a specific private device, add an entry such as `--allowed-peer-ip=192.168.50.20` to `services.coturn.command` in the deployment's `compose.yaml`. Substitute the device's address and keep the five deny rules. The explicit allow takes precedence over the matching denied range. Run `sudo docker compose config -q` to validate, then `sudo docker compose up -d --no-deps coturn` to apply. Recreating the container interrupts its active relay sessions.
 
 With an `--external-ip=EXTERNAL_IP/INTERNAL_IP` mapping, Coturn automatically allows the mapped `INTERNAL_IP`. If that address also hosts SSH, HTTP, or other services, the host firewall can restrict Coturn traffic to that address. Allow connections to relay ports within `MIN_PORT` through `MAX_PORT` that Coturn actually owns, along with their return traffic.
+
+<a id="ticket"></a>
+
+### Ticket verification (Lattice variant)
+
+This fork accepts **tickets only** for remote-control joins: the control plane issues an RS256 JWT (`aud=crossdesk-host`, default lifetime 600 seconds, `jti` replay protection), the client submits it together with a PoP proof bound to the `cnf` key, and signaling verifies it offline with the public key only. Copying a ticket therefore cannot hijack a session. Mount the control-plane public key read-only into the container and set the variables below; without the key, ticket joins fail with `TICKET_INVALID`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CROSSDESK_TICKET_PUBKEY_FILE` | unset | In-**container** path to the control-plane ticket public key (PEM); requires a read-only mount |
+| `CROSSDESK_TICKET_KID` | empty (no check) | Expected JWT header `kid` |
+| `CROSSDESK_TICKET_AUD` | `crossdesk-host` | Expected ticket `aud` |
+| `CROSSDESK_TICKET_ISSUER` | empty (no check) | Expected ticket `iss`; must be the same absolute URL as the control-plane configuration |
+| `ALLOW_PASSWORD_JOIN` | `0` | Emergency rollback only: set to `1` to restore legacy password joins; keep disabled in production |
+
+The default official `compose.yaml` does not mount ticket keys; the Lattice deployment variant (`deploy/crossdesk/compose.yaml` in the Lattice repository) includes the mount and variables. To deploy manually, extend `compose.yaml`:
+
+```yaml
+services:
+  crossdesk-server:
+    volumes:
+      - "./ticket:/ticket:ro"
+    environment:
+      CROSSDESK_TICKET_PUBKEY_FILE: "/ticket/ticket_pub.pem"
+      CROSSDESK_TICKET_KID: "${CROSSDESK_TICKET_KID:-}"
+      CROSSDESK_TICKET_AUD: "${CROSSDESK_TICKET_AUD:-crossdesk-host}"
+      CROSSDESK_TICKET_ISSUER: "${CROSSDESK_TICKET_ISSUER:-}"
+```
+
+Distribute only the public key; the signing key stays on the control plane. Restart the signaling container after rotating the key. The `jti` replay cache is in-process and lost on restart, which does not weaken security because tickets carry their own expiry. Older deployment files' `CROSSDESK_TICKET_ONLY` is no longer read: this build is ticket-only by default, and `ALLOW_PASSWORD_JOIN=1` is the password fallback. See [the ticket verifier](../src/ticket_verifier.h) for error codes and implementation details.
 
 <a id="ice"></a>
 
@@ -99,19 +136,31 @@ Clients advertising `ice_config_version: 1` receive a complete, expiring session
 
 ### Trust your server's certificate
 
-Default files are stored under `${CROSSDESK_DATA_DIR}/certs/`:
+Default files are stored under `${CROSSDESK_DATA_DIR}/certs/`. `<name>` comes from `CROSSDESK_TLS_SERVER_NAME` and defaults to `api.crossdesk.cn`:
 
 | File | Purpose |
 | --- | --- |
-| `api.crossdesk.cn_root.crt` | Root certificate distributed to clients |
-| `api.crossdesk.cn_bundle.crt` | Server certificate chain |
-| `api.crossdesk.cn.key` | Server private key, retained on the server |
+| `<name>_root.crt` | Root certificate distributed to clients (when generated) |
+| `<name>_bundle.crt` | Server certificate chain (server certificate + root) |
+| `<name>.key` | Server private key, retained on the server |
 
-These are **filenames expected by the program**; your server does not need the `api.crossdesk.cn` domain. The [certificate generator](../docker/generate_certs.sh) includes only `EXTERNAL_IP` as an IP subject alternative name. Use that IP in clients. For a custom domain, supply a valid certificate chain covering that domain and its private key at the `bundle.crt` and `.key` paths listed above.
+These are **filenames expected by the program**; your server does not need the `api.crossdesk.cn` domain. Changing `CROSSDESK_TLS_SERVER_NAME` changes the names read by both the server and Coturn; files under the old name are no longer used.
 
-The [startup script](../docker/start.sh) reuses existing certificates across image upgrades and IP changes in `.env`. A certificate issued by a system-trusted CA usually needs no separate root import.
+The [certificate generator](../docker/generate_certs.sh) writes only `EXTERNAL_IP` as an `IP` subject alternative name by default, so clients should use that IP. To serve a DNS name from the generated certificate, set `CROSSDESK_TLS_SAN` (for example `DNS:signal.example.com,IP:203.0.113.10`); the result is still a self-signed root that clients must trust as described below. Production deployments should instead use a chain and key issued by a system-trusted or internal CA: place them at `${CROSSDESK_DATA_DIR}/certs/<name>_bundle.crt` and `<name>.key`, or point `CROSSDESK_TLS_CERT` / `CROSSDESK_TLS_KEY` at in-container paths. Coturn still reads the name-derived files from `/certs`, so if explicit paths do not use those names, also adjust Coturn's `--cert` / `--pkey` arguments in `compose.yaml`.
 
-Copy your deployment's `api.crossdesk.cn_root.crt` to each client and import it into the system trust store:
+The [startup script](../docker/start.sh) only calls the generator when the chain or key is missing, and the generator refuses to overwrite existing files; image upgrades and `EXTERNAL_IP` changes in `.env` keep the existing certificate. To reissue, move the old files to a backup location or rerun the generator with `--force` (equivalent to `CROSSDESK_CERTS_FORCE=1`). A certificate issued by a system-trusted CA usually needs no separate root import.
+
+Generate a new set manually (custom DNS SAN and certificate name in the example):
+
+```bash
+CROSSDESK_TLS_SERVER_NAME=signal.example.com \
+CROSSDESK_TLS_SAN="DNS:signal.example.com,IP:203.0.113.10" \
+  bash docker/generate_certs.sh 203.0.113.10 /secure/crossdesk-certs
+```
+
+The first argument is the subject IP/hostname and the second is the output directory; when `CROSSDESK_DATA_DIR` is set and the second argument is omitted, output goes to `${CROSSDESK_DATA_DIR}/certs`. The script writes into a temporary directory first, so a failed run never leaves a partial set.
+
+Copy your deployment's `<name>_root.crt` to each client and import it into the system trust store (the examples use the default `api.crossdesk.cn` name; substitute your certificate name prefix):
 
 ```powershell
 # Windows: administrator PowerShell; substitute the actual file path
@@ -136,12 +185,12 @@ After manually installing the root certificate profile on an iPhone or iPad, ope
 
 ### Replace certificates issued by the old generator
 
-The old generator issued server certificates valid for 3650 days. iOS rejects them even when the device trusts the root. Run `openssl x509 -in api.crossdesk.cn_bundle.crt -noout -dates` to check the server certificate's validity dates. The updated generator issues server certificates valid for 825 days. Schedule replacement before expiry.
+The old generator issued server certificates valid for 3650 days. iOS rejects them even when the device trusts the root. Run `openssl x509 -in <name>_bundle.crt -noout -dates` to check the server certificate's validity dates. The updated generator issues server certificates valid for 825 days. Schedule replacement before expiry.
 
-1. On the server, run the updated script with `bash docker/generate_certs.sh <EXTERNAL_IP> <absolute-path-to-new-empty-directory>`. Substitute the actual IP and directory. Each run creates a new root and server certificate.
-2. Distribute the new directory's `api.crossdesk.cn_root.crt` to all clients and enable trust for it. Keep the old root trusted until the switch is complete.
+1. On the server, run the updated script with `bash docker/generate_certs.sh <EXTERNAL_IP> <absolute-path-to-new-empty-directory>`. Substitute the actual IP and directory; set `CROSSDESK_TLS_SERVER_NAME` / `CROSSDESK_TLS_SAN` first for custom names or DNS SANs. Each run creates a new root and server certificate and refuses to overwrite files already in the directory.
+2. Distribute the new directory's `<name>_root.crt` to all clients and enable trust for it. Keep the old root trusted until the switch is complete.
 3. In the deployment directory, run `sudo docker compose down`. Move `${CROSSDESK_DATA_DIR}/certs` to a backup location, put the new directory at the original `certs` path, then run `sudo docker compose up -d --no-build`.
-4. Reconnect using the configured IP. Once all clients connect, remove trust for the old root. To roll back, stop the services, restore the saved certificate directory, and start the services again.
+4. Reconnect using the configured IP/hostname. Once all clients connect, remove trust for the old root. To roll back, stop the services, restore the saved certificate directory, and start the services again.
 
 ### Configure the controller and host
 
@@ -159,7 +208,7 @@ The desktop client uses the **system trust store** and has no certificate-file p
 
 ## Status API
 
-`GET /stats` and `GET /api/stats` share the WSS HTTPS port, return aggregate statistics, allow cross-origin reads, and **do not require admin login**. Check from the server with the command below. Replace the example IP and adjust the root-certificate path if you changed the data directory:
+`GET /stats` and `GET /api/stats` share the WSS HTTPS port, return aggregate statistics, allow cross-origin reads, and **do not require admin login**. Check from the server with the command below. Replace the example IP and adjust the root-certificate path if you changed the data directory or certificate name (the example uses the default `api.crossdesk.cn`):
 
 ```bash
 curl --fail --cacert /var/lib/crossdesk/certs/api.crossdesk.cn_root.crt \
@@ -234,7 +283,7 @@ sudo docker compose pull coturn
 sudo docker compose up -d --no-build
 ```
 
-Direct binary execution requires the certificate, database, and log paths defined in [main.cpp](../src/main.cpp), including `/var/lib/crossdesk/certs`. `CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` configure Compose host mounts; they do not override paths in the binary. The binary does not generate certificates.
+Direct binary execution uses `CROSSDESK_DATA_DIR` / `CROSSDESK_LOG_DIR` / `CROSSDESK_TLS_SERVER_NAME` / `CROSSDESK_TLS_CERT` / `CROSSDESK_TLS_KEY` to override paths and certificate identity; unset variables keep the historical defaults `/var/lib/crossdesk` (`certs/`, `db/`) and `/var/log/crossdesk`. The binary neither creates the data directories nor generates certificates: create the directories and either run `docker/generate_certs.sh` (see above) or provide a CA-issued chain and key. Container deployments let the image entrypoint [start.sh](../docker/start.sh) create the directories and generate certificates on demand.
 
 ### CI test image
 

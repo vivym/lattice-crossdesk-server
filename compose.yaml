@@ -30,11 +30,18 @@ services:
       CROSSDESK_SERVER_PORT: "${CROSSDESK_SERVER_PORT:-9099}"
       # Certificate names inside the container derive from
       # CROSSDESK_TLS_SERVER_NAME; CROSSDESK_TLS_CERT / CROSSDESK_TLS_KEY accept
-      # full container paths for a custom chain and key mounted under
-      # ${CROSSDESK_DATA_DIR}/certs. Empty values keep the defaults.
+      # full container paths for a custom chain and key, usually mounted under
+      # ${CROSSDESK_DATA_DIR}/certs. Empty values keep the defaults. The start
+      # script only generates a self-signed set when the derived files are
+      # absent and uses CROSSDESK_TLS_SAN for the subjectAltName list (default
+      # IP:<EXTERNAL_IP>). Coturn mounts ${CROSSDESK_DATA_DIR}/certs and still
+      # reads /certs/<name>_bundle.crt and /certs/<name>.key, so custom
+      # materials should keep those derived file names (or override the coturn
+      # --cert/--pkey arguments below) for DTLS to keep working.
       CROSSDESK_TLS_SERVER_NAME: "${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}"
       CROSSDESK_TLS_CERT: "${CROSSDESK_TLS_CERT:-}"
       CROSSDESK_TLS_KEY: "${CROSSDESK_TLS_KEY:-}"
+      CROSSDESK_TLS_SAN: "${CROSSDESK_TLS_SAN:-}"
       COTURN_PUBLIC_HOST: "${COTURN_PUBLIC_HOST:-}"
       COTURN_PORT: "${COTURN_PORT:-3478}"
       COTURN_AUTH_SECRET: "${COTURN_AUTH_SECRET:?Set COTURN_AUTH_SECRET in .env}"
@@ -43,14 +50,20 @@ services:
       ADMIN_USERNAME: "${ADMIN_USERNAME:-}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
     volumes:
+      # Host directories are mounted at the historical container paths on
+      # purpose: the server, its start script and Coturn all resolve
+      # /var/lib/crossdesk and /var/log/crossdesk inside the container. Keep
+      # the targets fixed when changing the host-side sources.
       - "${CROSSDESK_DATA_DIR:-/var/lib/crossdesk}:/var/lib/crossdesk"
       - "${CROSSDESK_LOG_DIR:-/var/log/crossdesk}:/var/log/crossdesk"
     healthcheck:
-      # Check the certificate and key the server actually loads; the image's
-      # start script generates the default api.crossdesk.cn files when absent.
+      # Check the certificate chain and key the server actually loads. The
+      # container keeps the historical /var/lib/crossdesk, /var/log/crossdesk
+      # paths; the image entrypoint also accepts CROSSDESK_DATA_DIR overrides
+      # and explicit CROSSDESK_TLS_CERT / CROSSDESK_TLS_KEY paths.
       test:
         - CMD-SHELL
-        - test -s "$${CROSSDESK_TLS_CERT:-/var/lib/crossdesk/certs/$${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}_bundle.crt}" && test -s "$${CROSSDESK_TLS_KEY:-/var/lib/crossdesk/certs/$${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}.key}"
+        - test -s "$${CROSSDESK_TLS_CERT:-$${CROSSDESK_DATA_DIR:-/var/lib/crossdesk}/certs/$${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}_bundle.crt}" && test -s "$${CROSSDESK_TLS_KEY:-$${CROSSDESK_DATA_DIR:-/var/lib/crossdesk}/certs/$${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}.key}"
       interval: 5s
       timeout: 3s
       retries: 12
