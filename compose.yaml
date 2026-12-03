@@ -28,6 +28,13 @@ services:
       CROSSDESK_OFFLINE_RETENTION_DAYS: "${CROSSDESK_OFFLINE_RETENTION_DAYS:-180}"
       CROSSDESK_RETENTION_INTERVAL_SECONDS: "${CROSSDESK_RETENTION_INTERVAL_SECONDS:-3600}"
       CROSSDESK_SERVER_PORT: "${CROSSDESK_SERVER_PORT:-9099}"
+      # Certificate names inside the container derive from
+      # CROSSDESK_TLS_SERVER_NAME; CROSSDESK_TLS_CERT / CROSSDESK_TLS_KEY accept
+      # full container paths for a custom chain and key mounted under
+      # ${CROSSDESK_DATA_DIR}/certs. Empty values keep the defaults.
+      CROSSDESK_TLS_SERVER_NAME: "${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}"
+      CROSSDESK_TLS_CERT: "${CROSSDESK_TLS_CERT:-}"
+      CROSSDESK_TLS_KEY: "${CROSSDESK_TLS_KEY:-}"
       COTURN_PUBLIC_HOST: "${COTURN_PUBLIC_HOST:-}"
       COTURN_PORT: "${COTURN_PORT:-3478}"
       COTURN_AUTH_SECRET: "${COTURN_AUTH_SECRET:?Set COTURN_AUTH_SECRET in .env}"
@@ -39,9 +46,11 @@ services:
       - "${CROSSDESK_DATA_DIR:-/var/lib/crossdesk}:/var/lib/crossdesk"
       - "${CROSSDESK_LOG_DIR:-/var/log/crossdesk}:/var/log/crossdesk"
     healthcheck:
+      # Check the certificate and key the server actually loads; the image's
+      # start script generates the default api.crossdesk.cn files when absent.
       test:
         - CMD-SHELL
-        - test -s /var/lib/crossdesk/certs/api.crossdesk.cn.key && test -s /var/lib/crossdesk/certs/api.crossdesk.cn_bundle.crt
+        - test -s "$${CROSSDESK_TLS_CERT:-/var/lib/crossdesk/certs/$${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}_bundle.crt}" && test -s "$${CROSSDESK_TLS_KEY:-/var/lib/crossdesk/certs/$${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}.key}"
       interval: 5s
       timeout: 3s
       retries: 12
@@ -74,16 +83,16 @@ services:
       - "--listening-ip=${INTERNAL_IP:?Set INTERNAL_IP in .env}"
       - "--relay-ip=${INTERNAL_IP:?Set INTERNAL_IP in .env}"
       - "--external-ip=${EXTERNAL_IP:?Set EXTERNAL_IP in .env}/${INTERNAL_IP:?Set INTERNAL_IP in .env}"
-      - "--min-port=${MIN_PORT:-50000}"
-      - "--max-port=${MAX_PORT:-60000}"
+      - "--min-port=${MIN_PORT:-20000}"
+      - "--max-port=${MAX_PORT:-21999}"
       - --fingerprint
       - --use-auth-secret
       - --dtls
       - "--static-auth-secret=${COTURN_AUTH_SECRET:?Set COTURN_AUTH_SECRET in .env}"
       - "--realm=${COTURN_REALM:-crossdesk}"
       - "--stateless-nonce-secret=${COTURN_STATELESS_NONCE_SECRET:?Set COTURN_STATELESS_NONCE_SECRET in .env}"
-      - --cert=/certs/api.crossdesk.cn_bundle.crt
-      - --pkey=/certs/api.crossdesk.cn.key
+      - --cert=/certs/${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}_bundle.crt
+      - --pkey=/certs/${CROSSDESK_TLS_SERVER_NAME:-api.crossdesk.cn}.key
       - --log-file=/var/log/coturn/turn.log
       - --no-stdout-log
       - "--log-min-level=${COTURN_LOG_LEVEL:-warning}"

@@ -42,7 +42,7 @@ Open the configured ports in both the firewall and cloud security group:
 | --- | --- | --- |
 | `9099` | TCP | WSS signaling, HTTPS stats, and admin |
 | `3478` | TCP / UDP | STUN / TURN |
-| `50000`–`60000` | UDP | TURN relay |
+| `20000`–`21999` | UDP | TURN relay |
 
 From the configuration directory:
 
@@ -56,6 +56,22 @@ sudo docker compose ps
 The first start creates certificates and a database. Then complete **certificate trust and client setup** below. Compose's health check only checks certificate files; verify HTTPS and an actual remote session too. The Compose port defaults to `9099`; the standalone binary defaults to `9090`.
 
 [Full deployment guide](docs/DEPLOYMENT_EN.md) · [Custom ICE / TURN endpoints](docs/DEPLOYMENT_EN.md#ice)
+
+## Configuration
+
+Data, log, certificate and port paths are configured through environment variables; unset variables fall back to the defaults below, which match previous releases:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CROSSDESK_DATA_DIR` | `/var/lib/crossdesk` | Data root; `certs/` and `db/` live below it |
+| `CROSSDESK_LOG_DIR` | `/var/log/crossdesk` | Application log directory |
+| `CROSSDESK_TLS_SERVER_NAME` | `api.crossdesk.cn` | Certificate name; derives the default certificate and key file names |
+| `CROSSDESK_TLS_CERT` | `<data dir>/certs/<name>_bundle.crt` | Certificate chain path |
+| `CROSSDESK_TLS_KEY` | `<data dir>/certs/<name>.key` | Private key path |
+| `CROSSDESK_SERVER_PORT` | Compose `9099`, standalone binary `9090` | WSS / HTTPS port; the binary's first argument wins |
+| `MIN_PORT` / `MAX_PORT` | `20000` / `21999` | TURN relay UDP port range |
+
+In Compose deployments the in-container paths stay `/var/lib/crossdesk` and `/var/log/crossdesk` (mapped from the host data volume). For a custom certificate, place `<name>_bundle.crt` and `<name>.key` in `${CROSSDESK_DATA_DIR}/certs` and set `CROSSDESK_TLS_SERVER_NAME`; Coturn uses the same file names. The variables above also apply when running the binary directly.
 
 <a id="clients"></a>
 

@@ -42,7 +42,7 @@ openssl rand -hex 32
 | --- | --- | --- |
 | `9099` | TCP | WSS 信令、HTTPS 状态接口及后台 |
 | `3478` | TCP / UDP | STUN / TURN |
-| `50000`–`60000` | UDP | TURN 中继 |
+| `20000`–`21999` | UDP | TURN 中继 |
 
 在配置目录执行：
 
@@ -56,6 +56,22 @@ sudo docker compose ps
 首次启动生成证书与数据库，随后按下文完成**证书信任与客户端配置**。Compose 健康检查仅检查证书文件，仍需验证 HTTPS 与真实远控连接。Compose 默认端口为 `9099`，独立二进制默认端口为 `9090`。
 
 [完整部署指南](docs/DEPLOYMENT.md) · [自定义 ICE / TURN 节点](docs/DEPLOYMENT.md#ice)
+
+## 配置项
+
+服务端的路径、证书与端口通过环境变量配置，未设置时使用下列默认值（与旧版本行为一致）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CROSSDESK_DATA_DIR` | `/var/lib/crossdesk` | 数据根目录，`certs/` 与 `db/` 位于其下 |
+| `CROSSDESK_LOG_DIR` | `/var/log/crossdesk` | 应用日志目录 |
+| `CROSSDESK_TLS_SERVER_NAME` | `api.crossdesk.cn` | 证书名，默认证书 / 私钥文件名由它派生 |
+| `CROSSDESK_TLS_CERT` | `<数据目录>/certs/<证书名>_bundle.crt` | 证书链路径 |
+| `CROSSDESK_TLS_KEY` | `<数据目录>/certs/<证书名>.key` | 私钥路径 |
+| `CROSSDESK_SERVER_PORT` | Compose `9099`，独立二进制 `9090` | WSS / HTTPS 端口，二进制第一个命令行参数优先 |
+| `MIN_PORT` / `MAX_PORT` | `20000` / `21999` | TURN 中继 UDP 端口段 |
+
+Compose 部署的容器内路径固定为 `/var/lib/crossdesk`、`/var/log/crossdesk`（由数据卷映射）；自定义证书时，把 `<证书名>_bundle.crt` 与 `<证书名>.key` 放入 `${CROSSDESK_DATA_DIR}/certs` 并设置 `CROSSDESK_TLS_SERVER_NAME`（Coturn 使用同样的文件名）。直接运行二进制时上述变量同样生效。
 
 <a id="clients"></a>
 <a id="证书与客户端连接"></a>
