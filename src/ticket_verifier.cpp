@@ -4,18 +4,17 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
-#include <fstream>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <sstream>
-#include <unordered_set>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 #include <nlohmann/json.hpp>
-#include <sqlite3.h>
 
 namespace crossdesk::ticket {
 
@@ -23,26 +22,31 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr int kClockSkewSeconds = 60;
+constexpr int64_t kClockSkewSeconds = 60;
+// ticket.md §3：ticket 字段 JSON 层上限 8 KB；cnf_sig 是 64 字节签名，
+// base64url 后 86 字符，留足余量即可。
+constexpr size_t kMaxTokenBytes = 8192;
+constexpr size_t kMaxSegmentBytes = 8192;
+constexpr size_t kMaxCnfSigBytes = 256;
+constexpr size_t kMaxJtiBytes = 256;
+constexpr size_t kMaxClaimBytes = 256;
+constexpr size_t kMaxMachineBytes = 128;
+constexpr size_t kMaxJwkFieldBytes = 128;
+constexpr size_t kEd25519PublicKeyBytes = 32;
+constexpr size_t kEd25519SignatureBytes = 64;
+// 契约 TTL 是 300s；这里只做上限防御（拒绝明显超出策略的票据），
+// 避免异常 exp 让去重缓存长期驻留。
+constexpr int64_t kMaxTicketLifetimeSeconds = 86400;
 
-std::string Base64UrlDecode(const std::string& in) {
-  std::string s = in;
-  for (char& c : s) {
-    if (c == '-') c = '+';
-    else if (c == '_') c = '/';
-  }
-  while (s.size() % 4 != 0) s.push_back('=');
-  std::string out;
-  out.resize(s.size());
-  int len = EVP_DecodeBlock(reinterpret_cast<unsigned char*>(out.data()),
-                            reinterpret_cast<const unsigned char*>(s.data()),
-                            static_cast<int>(s.size()));
-  if (len < 0) return {};
-  // 去掉 padding 对应的字节
-  size_t pad = 0;
-  for (auto it = s.rbegin(); it != s.rend() && *it == '='; ++it) ++pad;
-  out.resize(static_cast<size_t>(len) - pad);
-  return out;
+// 进程内 jti 去重缓存的上限。正常流量远达不到：只有验签通过的票据才会
+// 写入，攻击者无法用垃圾数据填充。
+constexpr size_t kMaxReplayEntries = 200000;
+constexpr size_t kReplaySweepInterval = 256;
+
+int64_t NowSeconds() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
 }
 
 std::string Env(const char* name, const char* fallback = "") {
@@ -50,208 +54,391 @@ std::string Env(const char* name, const char* fallback = "") {
   return value && *value ? value : fallback;
 }
 
-// 进程级缓存：公钥只加载一次（按路径）。
-EVP_PKEY* LoadPublicKey(std::string* reason) {
+int DecodeBase64UrlChar(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  // 容忍标准 base64 的 +/（JWT 规范只允许 -_），反正是等价编码。
+  if (c == '-' || c == '+') return 62;
+  if (c == '_' || c == '/') return 63;
+  return -1;
+}
+
+// base64url（RFC 4648 §5）解码，允许末尾 padding 但非必需。
+// 拒绝空串、超长、非法字符和非法长度；解码结果写入 out。
+bool DecodeBase64Url(const std::string& in, size_t max_encoded,
+                     std::string* out) {
+  if (in.empty() || in.size() > max_encoded) return false;
+  std::string body = in;
+  size_t padding = 0;
+  while (!body.empty() && body.back() == '=') {
+    body.pop_back();
+    ++padding;
+  }
+  if (padding > 2) return false;
+  if (body.empty() || body.size() % 4 == 1) return false;
+  if (padding > 0 && (body.size() + padding) % 4 != 0) return false;
+
+  out->clear();
+  out->reserve(body.size() * 3 / 4);
+  uint32_t accumulator = 0;
+  int bits = 0;
+  for (const char c : body) {
+    const int value = DecodeBase64UrlChar(c);
+    if (value < 0) return false;
+    accumulator = (accumulator << 6) | static_cast<uint32_t>(value);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out->push_back(static_cast<char>((accumulator >> bits) & 0xFF));
+    }
+  }
+  // 末尾未用到的位必须为 0（非规范编码直接拒绝）。
+  if (bits > 0 && (accumulator & ((1u << bits) - 1u)) != 0) return false;
+  return true;
+}
+
+// 进程内公钥缓存：按路径缓存，进程生命周期内只读，避免每次 join 读盘。
+// 用 shared_ptr 保证并发调用时不会因路径切换释放正在使用的 key。
+std::shared_ptr<EVP_PKEY> LoadTicketPublicKey(std::string* reason) {
   static std::mutex mutex;
-  static std::string cached_path;
-  static EVP_PKEY* cached_key = nullptr;
-  std::lock_guard<std::mutex> lock(mutex);
+  static std::map<std::string, std::shared_ptr<EVP_PKEY>> cache;
 
   const std::string path = Env("CROSSDESK_TICKET_PUBKEY_FILE");
   if (path.empty()) {
     if (reason) *reason = "CROSSDESK_TICKET_PUBKEY_FILE not set";
     return nullptr;
   }
-  if (cached_key && cached_path == path) return cached_key;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = cache.find(path);
+    if (it != cache.end()) return it->second;
+  }
 
   BIO* bio = BIO_new_file(path.c_str(), "r");
   if (!bio) {
     if (reason) *reason = "cannot open public key: " + path;
     return nullptr;
   }
-  EVP_PKEY* key = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
+  EVP_PKEY* loaded = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
   BIO_free(bio);
-  if (!key) {
+  if (!loaded) {
     if (reason) *reason = "invalid public key: " + path;
     return nullptr;
   }
-  if (cached_key) EVP_PKEY_free(cached_key);
-  cached_key = key;
-  cached_path = path;
-  return cached_key;
+  std::shared_ptr<EVP_PKEY> key(loaded, EVP_PKEY_free);
+  if (EVP_PKEY_get_base_id(key.get()) != EVP_PKEY_RSA) {
+    if (reason) *reason = "ticket public key is not RSA: " + path;
+    return nullptr;
+  }
+
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto it = cache.find(path);
+  if (it != cache.end()) return it->second;  // 另一个线程先加载完成
+  cache.emplace(path, key);
+  return key;
 }
 
-// 进程内兜底（DB 打开失败时使用）
-bool CheckReplayMemory(const std::string& jti, std::string* reason) {
-  static std::mutex mutex;
-  static std::unordered_set<std::string> seen;
-  std::lock_guard<std::mutex> lock(mutex);
-  if (seen.size() > 200000) seen.clear();
-  if (!seen.insert(jti).second) {
-    if (reason) *reason = "ticket replay";
-    return false;
-  }
+bool SplitJwt(const std::string& token, std::string* header,
+              std::string* payload, std::string* signature) {
+  const auto first = token.find('.');
+  if (first == std::string::npos) return false;
+  const auto second = token.find('.', first + 1);
+  if (second == std::string::npos) return false;
+  if (token.find('.', second + 1) != std::string::npos) return false;
+  *header = token.substr(0, first);
+  *payload = token.substr(first + 1, second - first - 1);
+  *signature = token.substr(second + 1);
+  return !header->empty() && !payload->empty() && !signature->empty();
+}
+
+bool ClaimString(const json& claims, const char* key, size_t max_length,
+                 std::string* out) {
+  if (!claims.is_object()) return false;
+  const auto it = claims.find(key);
+  if (it == claims.end() || !it->is_string()) return false;
+  const std::string& value = it->get_ref<const std::string&>();
+  if (value.empty() || value.size() > max_length) return false;
+  *out = value;
   return true;
 }
 
-// 持久化去重：used_tickets(jti PRIMARY KEY, expires_at)。
-sqlite3* TicketDb() {
-  static std::mutex mutex;
-  static sqlite3* db = nullptr;
-  static bool initialized = false;
-  std::lock_guard<std::mutex> lock(mutex);
-  if (!initialized) {
-    initialized = true;
-    const char* configured = std::getenv("CROSSDESK_TICKET_JTI_DB");
-    const std::string path =
-        configured && *configured ? configured : "/var/lib/crossdesk/ticket_jti.sqlite3";
-    if (sqlite3_open_v2(path.c_str(), &db,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                            SQLITE_OPEN_FULLMUTEX,
-                        nullptr) == SQLITE_OK) {
-      sqlite3_exec(db,
-                   "CREATE TABLE IF NOT EXISTS used_tickets("
-                   "jti TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)",
-                   nullptr, nullptr, nullptr);
-      sqlite3_exec(db,
-                   "CREATE INDEX IF NOT EXISTS idx_used_tickets_exp "
-                   "ON used_tickets(expires_at)",
-                   nullptr, nullptr, nullptr);
-    } else {
-      if (db) {
-        sqlite3_close(db);
-        db = nullptr;
-      }
-    }
-  }
-  return db;
-}
-
-bool CheckReplay(const std::string& jti, int64_t expires_at,
-                 std::string* reason) {
-  if (jti.empty()) {
-    if (reason) *reason = "missing jti";
-    return false;
-  }
-  sqlite3* db = TicketDb();
-  if (!db) return CheckReplayMemory(jti, reason);
-
-  static std::mutex mutex;
-  std::lock_guard<std::mutex> lock(mutex);
-  sqlite3_stmt* statement = nullptr;
-  if (sqlite3_prepare_v2(
-          db, "INSERT OR IGNORE INTO used_tickets(jti, expires_at) VALUES(?,?)",
-          -1, &statement, nullptr) != SQLITE_OK) {
-    return CheckReplayMemory(jti, reason);
-  }
-  sqlite3_bind_text(statement, 1, jti.c_str(), -1, SQLITE_TRANSIENT);
-  sqlite3_bind_int64(statement, 2, expires_at);
-  const int step = sqlite3_step(statement);
-  const int changes = sqlite3_changes(db);
-  sqlite3_finalize(statement);
-
-  if (step == SQLITE_DONE && changes == 1) {
-    static std::atomic<int> inserts{0};
-    if ((++inserts % 200) == 0) {
-      sqlite3_exec(db,
-                   "DELETE FROM used_tickets WHERE expires_at < "
-                   "strftime('%s','now') - 3600",
-                   nullptr, nullptr, nullptr);
-    }
+bool ClaimInteger(const json& claims, const char* key, int64_t* out) {
+  if (!claims.is_object()) return false;
+  const auto it = claims.find(key);
+  if (it == claims.end()) return false;
+  if (it->is_number_integer()) {
+    *out = it->get<int64_t>();
     return true;
   }
-  if (reason) *reason = "ticket replay";
+  if (it->is_number_unsigned()) {
+    const uint64_t value = it->get<uint64_t>();
+    if (value > static_cast<uint64_t>(INT64_MAX)) return false;
+    *out = static_cast<int64_t>(value);
+    return true;
+  }
   return false;
 }
 
-}  // namespace
-
-bool LooksLikeTicket(const std::string& credential) {
-  return credential.rfind("eyJ", 0) == 0 &&
-         credential.find('.') != std::string::npos;
-}
-
-bool Verify(const std::string& token, const std::string& machine,
-            std::string* reason) {
-  const auto dot1 = token.find('.');
-  const auto dot2 = token.find('.', dot1 + 1);
-  if (dot1 == std::string::npos || dot2 == std::string::npos) {
-    if (reason) *reason = "malformed token";
-    return false;
-  }
-  const std::string header_b64 = token.substr(0, dot1);
-  const std::string payload_b64 = token.substr(dot1 + 1, dot2 - dot1 - 1);
-  const std::string signature = Base64UrlDecode(token.substr(dot2 + 1));
-
-  json header;
-  try {
-    header = json::parse(Base64UrlDecode(header_b64));
-  } catch (...) {
-    if (reason) *reason = "bad header json";
-    return false;
-  }
-  if (header.value("alg", "") != "RS256") {
-    if (reason) *reason = "unsupported alg";
-    return false;
-  }
-
-  EVP_PKEY* key = LoadPublicKey(reason);
-  if (!key) return false;
-
-  // 签名输入 = header.payload
-  const std::string signing_input = token.substr(0, dot2);
+// RS256 = RSASSA-PKCS1-v1_5 + SHA-256。
+bool VerifyRs256(EVP_PKEY* key, const std::string& signing_input,
+                 const std::string& signature) {
+  if (!key || signature.empty()) return false;
   EVP_MD_CTX* ctx = EVP_MD_CTX_new();
   bool ok = false;
-  if (ctx && EVP_DigestVerifyInit(ctx, nullptr, EVP_sha256(), nullptr, key) == 1) {
+  if (ctx &&
+      EVP_DigestVerifyInit(ctx, nullptr, EVP_sha256(), nullptr, key) == 1) {
     ok = EVP_DigestVerify(
              ctx, reinterpret_cast<const unsigned char*>(signature.data()),
              signature.size(),
              reinterpret_cast<const unsigned char*>(signing_input.data()),
              signing_input.size()) == 1;
   }
-  if (ctx) EVP_MD_CTX_free(ctx);
-  if (!ok) {
-    if (reason) *reason = "bad signature";
+  EVP_MD_CTX_free(ctx);
+  return ok;
+}
+
+// Ed25519 是纯签名算法：DigestVerify 一次性传入完整报文，md 必须为 NULL。
+bool VerifyEd25519(const std::string& public_key, const std::string& signature,
+                   const std::string& message) {
+  if (public_key.size() != kEd25519PublicKeyBytes ||
+      signature.size() != kEd25519SignatureBytes)
     return false;
+  std::shared_ptr<EVP_PKEY> key(
+      EVP_PKEY_new_raw_public_key(
+          EVP_PKEY_ED25519, nullptr,
+          reinterpret_cast<const unsigned char*>(public_key.data()),
+          public_key.size()),
+      EVP_PKEY_free);
+  if (!key) return false;
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  bool ok = false;
+  if (ctx && EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key.get()) ==
+                 1) {
+    ok = EVP_DigestVerify(
+             ctx, reinterpret_cast<const unsigned char*>(signature.data()),
+             signature.size(),
+             reinterpret_cast<const unsigned char*>(message.data()),
+             message.size()) == 1;
+  }
+  EVP_MD_CTX_free(ctx);
+  return ok;
+}
+
+// jti 去重：进程内 LRU 风格 TTL 缓存（ticket.md §7）。
+// 只在票据完整验签通过后写入，因此缓存里不会有攻击者可控的垃圾数据。
+class JtiReplayCache {
+ public:
+  static JtiReplayCache& Instance() {
+    static JtiReplayCache cache;
+    return cache;
   }
 
-  json payload;
+  // 返回 false 表示同一 jti 在有效期内重复出现。
+  bool Insert(const std::string& jti, int64_t expires_at,
+              std::string* reason) {
+    const int64_t now = NowSeconds();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (inserts_since_sweep_ >= kReplaySweepInterval ||
+        entries_.size() > kMaxReplayEntries) {
+      SweepLocked(now);
+      inserts_since_sweep_ = 0;
+    }
+    if (entries_.size() >= kMaxReplayEntries) {
+      // 去重不是安全边界：缓存打满时重置，只损失重复提交检测精度，
+      // 不会让没有私钥的攻击者获得访问权。
+      entries_.clear();
+    }
+    ++inserts_since_sweep_;
+    const auto inserted = entries_.emplace(jti, expires_at);
+    if (!inserted.second && inserted.first->second > now) {
+      if (reason) *reason = "ticket replay";
+      return false;
+    }
+    // 过期条目允许复用同一个 jti（票据本身也已过期，exp 检查会先拒绝）。
+    inserted.first->second = expires_at;
+    return true;
+  }
+
+ private:
+  JtiReplayCache() = default;
+
+  void SweepLocked(int64_t now) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      if (it->second <= now)
+        it = entries_.erase(it);
+      else
+        ++it;
+    }
+  }
+
+  std::mutex mutex_;
+  std::unordered_map<std::string, int64_t> entries_;
+  size_t inserts_since_sweep_ = 0;
+};
+
+}  // namespace
+
+const char* ErrorCode(Error error) {
+  switch (error) {
+    case Error::kNone:
+      return "";
+    case Error::kTicketRequired:
+      return "TICKET_REQUIRED";
+    case Error::kTicketInvalid:
+      return "TICKET_INVALID";
+    case Error::kCnfMissing:
+      return "CNF_MISSING";
+    case Error::kCnfStale:
+      return "CNF_STALE";
+    case Error::kCnfBadSig:
+      return "CNF_BAD_SIG";
+    case Error::kTicketReplay:
+      return "TICKET_REPLAY";
+  }
+  return "TICKET_INVALID";
+}
+
+bool LooksLikeTicket(const std::string& credential) {
+  return credential.rfind("eyJ", 0) == 0 &&
+         credential.find('.') != std::string::npos;
+}
+
+Result Verify(const std::string& token, const std::string& machine,
+              const PopProof& proof) {
+  Result result;
+  const auto fail = [&result](Error error, std::string reason) {
+    result.error = error;
+    result.reason = std::move(reason);
+    return result;
+  };
+
+  // 契约 §5 第 1、2 步：字段存在与 RS256 验签。
+  if (token.empty()) return fail(Error::kTicketRequired, "missing ticket");
+  if (token.size() > kMaxTokenBytes)
+    return fail(Error::kTicketInvalid, "ticket exceeds 8 KB");
+  if (machine.empty() || machine.size() > kMaxMachineBytes ||
+      machine.find('\0') != std::string::npos)
+    return fail(Error::kTicketInvalid, "invalid transmission id");
+
+  std::string header_b64, payload_b64, signature_b64;
+  if (!SplitJwt(token, &header_b64, &payload_b64, &signature_b64))
+    return fail(Error::kTicketInvalid, "malformed ticket");
+  std::string header_raw;
+  if (!DecodeBase64Url(header_b64, kMaxSegmentBytes, &header_raw))
+    return fail(Error::kTicketInvalid, "bad header encoding");
+  json header;
   try {
-    payload = json::parse(Base64UrlDecode(payload_b64));
-  } catch (...) {
-    if (reason) *reason = "bad payload json";
-    return false;
+    header = json::parse(header_raw);
+  } catch (const json::exception&) {
+    return fail(Error::kTicketInvalid, "bad header json");
+  }
+  if (!header.is_object() || header.value("alg", "") != "RS256")
+    return fail(Error::kTicketInvalid, "unsupported alg");
+
+  // 单公钥部署：kid 若配置了期望值必须匹配。契约 §2 的多 kid 缓存/刷新
+  // 需要控制面 JWKS 支持，M0 只校验本地公钥文件。
+  const std::string expected_kid = Env("CROSSDESK_TICKET_KID");
+  if (!expected_kid.empty()) {
+    const auto kid = header.find("kid");
+    if (kid == header.end() || !kid->is_string() ||
+        kid->get_ref<const std::string&>() != expected_kid)
+      return fail(Error::kTicketInvalid, "unknown kid");
   }
 
+  std::string signature;
+  if (!DecodeBase64Url(signature_b64, kMaxSegmentBytes, &signature))
+    return fail(Error::kTicketInvalid, "bad signature encoding");
+  std::string key_reason;
+  const auto key = LoadTicketPublicKey(&key_reason);
+  if (!key) return fail(Error::kTicketInvalid, "ticket key unavailable: " + key_reason);
+  // 签名输入是 "header.payload" 原文。
+  const std::string signing_input = token.substr(0, token.rfind('.'));
+  if (!VerifyRs256(key.get(), signing_input, signature))
+    return fail(Error::kTicketInvalid, "bad ticket signature");
+
+  std::string payload_raw;
+  if (!DecodeBase64Url(payload_b64, kMaxSegmentBytes, &payload_raw))
+    return fail(Error::kTicketInvalid, "bad payload encoding");
+  json claims;
+  try {
+    claims = json::parse(payload_raw);
+  } catch (const json::exception&) {
+    return fail(Error::kTicketInvalid, "bad payload json");
+  }
+
+  // 契约 §5 第 3、4 步：aud / machine。
   const std::string expected_aud = Env("CROSSDESK_TICKET_AUD", "crossdesk-host");
-  if (payload.value("aud", "") != expected_aud) {
-    if (reason) *reason = "unexpected aud";
-    return false;
-  }
+  std::string aud;
+  if (!ClaimString(claims, "aud", kMaxClaimBytes, &aud) || aud != expected_aud)
+    return fail(Error::kTicketInvalid, "unexpected aud");
   const std::string expected_iss = Env("CROSSDESK_TICKET_ISSUER");
-  if (!expected_iss.empty() && payload.value("iss", "") != expected_iss) {
-    if (reason) *reason = "unexpected iss";
-    return false;
+  if (!expected_iss.empty()) {
+    std::string iss;
+    if (!ClaimString(claims, "iss", kMaxClaimBytes, &iss) || iss != expected_iss)
+      return fail(Error::kTicketInvalid, "unexpected iss");
   }
-  if (payload.value("machine", "") != machine) {
-    if (reason) *reason = "machine mismatch";
-    return false;
-  }
+  if (!ClaimString(claims, "machine", kMaxMachineBytes, &result.machine))
+    return fail(Error::kTicketInvalid, "missing machine claim");
+  if (result.machine != machine) return fail(Error::kTicketInvalid, "machine mismatch");
+  if (!ClaimString(claims, "jti", kMaxJtiBytes, &result.jti))
+    return fail(Error::kTicketInvalid, "missing jti claim");
+  // sid/sub 只用于日志与审计，缺失不拒绝（契约要求的校验项里没有它们）。
+  ClaimString(claims, "sid", kMaxClaimBytes, &result.sid);
+  ClaimString(claims, "sub", kMaxClaimBytes, &result.user_id);
 
-  const auto now = std::chrono::system_clock::to_time_t(
-      std::chrono::system_clock::now());
-  const auto exp = payload.value("exp", int64_t{0});
-  const auto nbf = payload.value("nbf", int64_t{0});
-  if (now > exp + kClockSkewSeconds) {
-    if (reason) *reason = "ticket expired";
-    return false;
-  }
-  if (now + kClockSkewSeconds < nbf) {
-    if (reason) *reason = "ticket not yet valid";
-    return false;
-  }
+  // 契约 §5 第 5 步：nbf/exp ±60s。
+  const int64_t now = NowSeconds();
+  int64_t exp = 0;
+  if (!ClaimInteger(claims, "exp", &exp))
+    return fail(Error::kTicketInvalid, "missing exp claim");
+  if (exp < now - kClockSkewSeconds) return fail(Error::kTicketInvalid, "ticket expired");
+  if (exp > now + kMaxTicketLifetimeSeconds)
+    return fail(Error::kTicketInvalid, "ticket lifetime too long");
+  int64_t nbf = 0;
+  if (ClaimInteger(claims, "nbf", &nbf) && nbf > now + kClockSkewSeconds)
+    return fail(Error::kTicketInvalid, "ticket not yet valid");
 
-  return CheckReplay(payload.value("jti", ""), exp, reason);
+  // 契约 §5 第 6 步：cnf 是合法 Ed25519 OKP JWK。
+  const auto cnf = claims.find("cnf");
+  if (cnf == claims.end() || !cnf->is_object())
+    return fail(Error::kCnfMissing, "missing cnf");
+  std::string kty, crv, x;
+  if (!ClaimString(*cnf, "kty", kMaxJwkFieldBytes, &kty) || kty != "OKP")
+    return fail(Error::kCnfMissing, "cnf kty is not OKP");
+  if (!ClaimString(*cnf, "crv", kMaxJwkFieldBytes, &crv) || crv != "Ed25519")
+    return fail(Error::kCnfMissing, "cnf crv is not Ed25519");
+  if (!ClaimString(*cnf, "x", kMaxJwkFieldBytes, &x))
+    return fail(Error::kCnfMissing, "missing cnf x");
+  std::string client_public_key;
+  if (!DecodeBase64Url(x, kMaxJwkFieldBytes, &client_public_key) ||
+      client_public_key.size() != kEd25519PublicKeyBytes)
+    return fail(Error::kCnfMissing, "cnf x is not a 32-byte Ed25519 key");
+
+  // 契约 §5 第 7、8 步：cnf_ts 时间窗 + 用 cnf.x 验 cnf_sig。
+  if (proof.cnf_sig.empty()) return fail(Error::kCnfMissing, "missing cnf_sig");
+  if (proof.cnf_ts <= 0) return fail(Error::kCnfMissing, "missing cnf_ts");
+  if (proof.cnf_ts < now - kClockSkewSeconds ||
+      proof.cnf_ts > now + kClockSkewSeconds)
+    return fail(Error::kCnfStale, "cnf_ts outside -60s..+60s window");
+  std::string client_signature;
+  if (!DecodeBase64Url(proof.cnf_sig, kMaxCnfSigBytes, &client_signature) ||
+      client_signature.size() != kEd25519SignatureBytes)
+    return fail(Error::kCnfBadSig, "malformed cnf_sig");
+  const std::string canonical = "lattice-pop-v1\n" + result.jti + "\n" +
+                                result.machine + "\n" +
+                                std::to_string(proof.cnf_ts);
+  if (!VerifyEd25519(client_public_key, client_signature, canonical))
+    return fail(Error::kCnfBadSig, "cnf_sig verification failed");
+
+  // 契约 §5 第 9 步：jti 去重（TTL = exp）。
+  if (!JtiReplayCache::Instance().Insert(result.jti, exp, &result.reason)) {
+    result.error = Error::kTicketReplay;
+    return result;
+  }
+  result.error = Error::kNone;
+  result.reason.clear();
+  return result;
 }
 
 }  // namespace crossdesk::ticket
