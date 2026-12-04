@@ -266,6 +266,29 @@ json BridgeHostClaimsFor(const std::string& jti, int64_t now,
               {"exp", now + 60}};
 }
 
+// --- hop A C3（bridge-ticket.md §5）：bridge→容器的 join 票 ---
+// aud 保持 crossdesk-host（旧容器零改动），用 sub=bridge:<bridge_host> 标识
+// bridge 特权主体；bridge_sid/bridge_host/worker_id 是控制面签名的附加声明，
+// machine 是本容器设备 id（= target_machine），PoP 用 v1 canonical（§5.1）。
+json ContainerJoinClaimsFor(const std::string& jti, int64_t now,
+                            const Pkey& worker_key,
+                            const std::string& container_machine) {
+  return json{{"iss", "https://issuer.test"},
+              {"aud", "crossdesk-host"},
+              {"sub", std::string("bridge:") + kBridgeHost},
+              {"sid", "sid-123"},
+              {"bridge_sid", kBridgeSid},
+              {"bridge_host", kBridgeHost},
+              {"worker_id", kBridgeWorker},
+              {"machine", container_machine},
+              {"jti", jti},
+              {"perms", {"view", "input"}},
+              {"cnf", CnfJwk(worker_key)},
+              {"iat", now - 1},
+              {"nbf", now - 1},
+              {"exp", now + 60}};
+}
+
 // 契约 §1.2 冻结的 ID 形状生成器（并发测试要一批互不相同的合法 id）。
 std::string MakeRendezvousId(uint64_t seed) {
   static constexpr char kAlphabet[] =
@@ -1147,6 +1170,134 @@ int main() {
                                      contenders[winner].bridge_host),
              "the winning host can unregister the contested rendezvous");
       Expect(registry.Size() == 0, "registry is empty after cleanup");
+    }
+  }
+
+  // 19. hop A C3：aud=crossdesk-host + sub=bridge:<bh> 的容器 join 票（§5）。
+  {
+    const int64_t now = NowSeconds();
+    const std::string container_machine = machine;  // C3.machine = 容器设备 id
+    const auto c3_claims = [&](const std::string& jti_value) {
+      return ContainerJoinClaimsFor(jti_value, now, client, container_machine);
+    };
+    const auto c3_verify = [&](const std::string& jti_value,
+                               const std::string& machine_id) {
+      return crossdesk::ticket::Verify(
+          MakeJwt(c3_claims(jti_value), rsa), machine_id,
+          MakeProof(client, jti_value, machine_id, now));
+    };
+
+    // 正向：验签通过；与旧直连票/ C1 区分，bridge 声明来自已验签 claims，
+    // target_machine 取 machine（容器设备 id）。
+    const std::string c3_jti = NextJti();
+    const Result c3 = c3_verify(c3_jti, container_machine);
+    Expect(c3.ok(), "valid C3 container join ticket and v1 PoP are accepted");
+    Expect(!c3.is_bridge(), "C3 result is not a client bridge join ticket");
+    Expect(!c3.is_bridge_host(), "C3 result is not a bridge host ticket");
+    Expect(c3.is_container_join(), "C3 result is flagged as a container join");
+    Expect(c3.mode == crossdesk::ticket::Mode::kDirect,
+           "C3 keeps the direct aud/verification path");
+    Expect(c3.jti == c3_jti, "C3 result carries the jti");
+    Expect(c3.user_id == std::string("bridge:") + kBridgeHost,
+           "C3 result carries the privileged bridge subject");
+    Expect(c3.bridge_sid == kBridgeSid,
+           "C3 result carries bridge_sid for the relay binding");
+    Expect(c3.bridge_host == kBridgeHost,
+           "C3 result carries bridge_host for the relay binding");
+    Expect(c3.worker_id == kBridgeWorker,
+           "C3 result carries worker_id for the relay binding");
+    Expect(c3.target_machine == container_machine,
+           "C3 target_machine is the container device id");
+    Expect(c3.exp == now + 60, "C3 result carries exp");
+
+    // 旧直连票行为不变：没有 bridge 声明，不进入 C3 路径（报文/转发均不变）。
+    {
+      const std::string jti = NextJti();
+      const Result legacy = crossdesk::ticket::Verify(
+          MakeJwt(claims_for(jti, now), rsa), machine,
+          MakeProof(client, jti, machine, now));
+      Expect(legacy.ok(), "legacy direct ticket is still accepted");
+      Expect(!legacy.is_container_join() && legacy.bridge_sid.empty(),
+             "legacy direct ticket is not a C3 container join");
+    }
+
+    // 冻结附加声明缺失/形状非法 → TICKET_INVALID（fail closed）。
+    for (const char* field : {"bridge_sid", "bridge_host", "worker_id"}) {
+      const std::string jti = NextJti();
+      json claims = c3_claims(jti);
+      claims.erase(field);
+      ExpectError(crossdesk::ticket::Verify(
+                      MakeJwt(claims, rsa), container_machine,
+                      MakeProof(client, jti, container_machine, now)),
+                  Error::kTicketInvalid,
+                  std::string("C3 without ") + field + " is rejected");
+    }
+    {
+      const std::string jti = NextJti();
+      json claims = c3_claims(jti);
+      claims["bridge_sid"] = "bs-not-a-uuid";
+      ExpectError(crossdesk::ticket::Verify(
+                      MakeJwt(claims, rsa), container_machine,
+                      MakeProof(client, jti, container_machine, now)),
+                  Error::kTicketInvalid,
+                  "C3 with a malformed bridge_sid is rejected");
+      claims = c3_claims(NextJti());
+      claims["worker_id"] = "worker-1";
+      ExpectError(crossdesk::ticket::Verify(
+                      MakeJwt(claims, rsa), container_machine,
+                      MakeProof(client, claims["jti"].get<std::string>(),
+                                container_machine, now)),
+                  Error::kTicketInvalid,
+                  "C3 with a malformed worker_id is rejected");
+    }
+
+    // sub 必须等于 bridge:<bridge_host>（§5.1/§7 D7）。
+    {
+      const std::string jti = NextJti();
+      json claims = c3_claims(jti);
+      claims["sub"] = "bridge:bh-0000000000000000";
+      ExpectError(crossdesk::ticket::Verify(
+                      MakeJwt(claims, rsa), container_machine,
+                      MakeProof(client, jti, container_machine, now)),
+                  Error::kTicketInvalid,
+                  "C3 subject that does not match bridge_host is rejected");
+    }
+
+    // C3 的 PoP 必须用 v1 canonical；v2 签名 → CNF_BAD_SIG（域分离，§10.1）。
+    {
+      const std::string jti = NextJti();
+      ExpectError(crossdesk::ticket::Verify(
+                      MakeJwt(c3_claims(jti), rsa), container_machine,
+                      MakeBridgeProof(client, jti, now)),
+                  Error::kCnfBadSig,
+                  "v2 PoP canonical on a C3 container join is CNF_BAD_SIG");
+    }
+
+    // machine 必须是容器设备 id（C3.machine = target_machine，§5.1）。
+    {
+      const std::string jti = NextJti();
+      json claims = c3_claims(jti);
+      claims["machine"] = kBridgeRendezvous;  // rendezvous 不是容器设备 id
+      ExpectError(crossdesk::ticket::Verify(
+                      MakeJwt(claims, rsa), kBridgeRendezvous,
+                      MakeProof(client, jti, kBridgeRendezvous, now)),
+                  Error::kTicketInvalid,
+                  "C3 machine that is not a container device id is rejected");
+    }
+
+    // 失败（PoP 错误）不消耗 jti：修好签名后同一 C3 票可以重试。
+    {
+      const std::string jti = NextJti();
+      const std::string jwt = MakeJwt(c3_claims(jti), rsa);
+      ExpectError(crossdesk::ticket::Verify(
+                      jwt, container_machine,
+                      MakeProof(client, jti, container_machine, now - 3600)),
+                  Error::kCnfStale, "stale C3 PoP is CNF_STALE");
+      Expect(crossdesk::ticket::Verify(
+                 jwt, container_machine,
+                 MakeProof(client, jti, container_machine, now))
+                 .ok(),
+             "a failed C3 PoP does not consume the jti");
     }
   }
 

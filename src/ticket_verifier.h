@@ -70,6 +70,13 @@ struct Result {
   bool ok() const { return error == Error::kNone; }
   bool is_bridge() const { return mode == Mode::kBridge; }
   bool is_bridge_host() const { return mode == Mode::kBridgeHost; }
+  // hop A 的 C3（bridge-ticket.md §5）：aud=crossdesk-host 的容器 join 票，用
+  // `sub=bridge:<bridge_host>` 标识 bridge 特权主体并携带冻结的附加声明
+  // （bridge_sid/bridge_host/worker_id）；成功时 target_machine = machine（容器
+  // 设备 id）。旧直连票（sub=用户）不受影响，始终返回 false。
+  bool is_container_join() const {
+    return mode == Mode::kDirect && !bridge_sid.empty();
+  }
 };
 
 // 校验票据与 PoP。machine 为 join 的 transmission_id（bridge 模式为

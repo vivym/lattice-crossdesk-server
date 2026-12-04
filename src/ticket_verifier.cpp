@@ -514,6 +514,33 @@ Result Verify(const std::string& token, const std::string& machine,
       return fail(Error::kTicketInvalid, "perms must contain \"view\"");
   }
 
+  // bridge-ticket §5.1：hop A 的 C3 是 aud=crossdesk-host 的容器 join 票，用
+  // `sub=bridge:<bridge_host>` 标识 bridge 特权主体；bridge_sid/bridge_host/
+  // worker_id 是控制面签名的冻结附加声明，容器本身忽略，但信令端转发 C4
+  // admission 行时必须用它们与 join 行比对（防止客户端伪造绑定字段）。旧直连
+  // 票的 sub 是用户 id，不进入该分支，行为逐字节不变。
+  if (result.mode == Mode::kDirect &&
+      result.user_id.rfind("bridge:", 0) == 0) {
+    if (!ClaimString(claims, "bridge_sid", kMaxClaimBytes, &result.bridge_sid) ||
+        !crossdesk::bridge::IsBridgeSid(result.bridge_sid))
+      return fail(Error::kTicketInvalid, "missing/invalid C3 bridge_sid");
+    if (!ClaimString(claims, "bridge_host", kMaxClaimBytes, &result.bridge_host) ||
+        !crossdesk::bridge::IsBridgeHostId(result.bridge_host))
+      return fail(Error::kTicketInvalid, "missing/invalid C3 bridge_host");
+    if (!ClaimString(claims, "worker_id", kMaxClaimBytes, &result.worker_id) ||
+        !crossdesk::bridge::IsWorkerId(result.worker_id))
+      return fail(Error::kTicketInvalid, "missing/invalid C3 worker_id");
+    // §5.1/§7 D7：sub 必须等于 bridge:<bridge_host>（bridge_id == bridge_host_id）。
+    if (result.user_id != "bridge:" + result.bridge_host)
+      return fail(Error::kTicketInvalid,
+                  "C3 subject does not match bridge_host");
+    if (!crossdesk::bridge::IsTargetMachineId(result.machine))
+      return fail(Error::kTicketInvalid,
+                  "C3 machine is not a container device id");
+    // C3 的 machine 就是 target_machine（§5.1）；转发 C4 行时作为绑定字段。
+    result.target_machine = result.machine;
+  }
+
   // bridge-ticket §4.1/§4.2：C2 注册票的冻结声明。与 C1 共用 bridge_* 形状，
   // 额外要求 sub=bridge:<bridge_host>（控制面特权主体，客户端永远拿不到）。
   if (result.mode == Mode::kBridgeHost) {

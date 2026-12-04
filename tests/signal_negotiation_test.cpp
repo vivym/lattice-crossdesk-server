@@ -734,6 +734,265 @@ int main() {
                    sent_messages[0].value("error_code", "") == "TICKET_INVALID",
                "C1 with a mismatched target_machine is rejected");
 
+        // ---- hop A（C3 + C4）：服务端把 bridge 行转发给容器 host ----
+        // 契约 §5.2/§6.4：C3 是 aud=crossdesk-host、sub=bridge:<bh> 的容器
+        // join 票；C4 由容器侧离线校验，server 只转发**已验证**数据（绑定
+        // 字段取自已验签的 C3 声明），并原样带上 C4 admission。
+        const std::string container = offline_host.device_id;
+        const std::string fake_admission =
+            "eyJhbGciOiJSUzI1NiJ9."
+            "eyJhdWQiOiJsYXR0aWNlLWJyaWRnZS1hZG1pc3Npb24ifQ.c2ln";
+        const auto c3_claims = [&](const std::string& jti_value,
+                                   const std::string& machine_id) {
+          return json{{"iss", "https://issuer.test"},
+                      {"aud", "crossdesk-host"},
+                      {"sub", std::string("bridge:") + bridge_host},
+                      {"sid", session_sid},
+                      {"bridge_sid", bridge_sid},
+                      {"bridge_host", bridge_host},
+                      {"worker_id", worker_id},
+                      {"machine", machine_id},
+                      {"jti", jti_value},
+                      {"perms", {"view", "input"}},
+                      {"cnf", CnfJwk(session_key)},
+                      {"iat", bridge_now - 1},
+                      {"nbf", bridge_now - 1},
+                      {"exp", bridge_now + 60}};
+        };
+        const auto c3_ticket = [&](const std::string& jti_value) {
+          return MakeTicket(ticket_rsa, c3_claims(jti_value, container));
+        };
+        const auto c3_join_request = [&](const std::string& jti_value,
+                                         const json& bridge_row) {
+          json request = {{"type", "join_transmission"},
+                          {"user_id", "C-controller"},
+                          {"transmission_id", container},
+                          {"ticket", c3_ticket(jti_value)},
+                          {"cnf_sig", SignPop(session_key, jti_value, container,
+                                              bridge_now)},
+                          {"cnf_ts", bridge_now}};
+          if (!bridge_row.is_null()) request["bridge"] = bridge_row;
+          return request;
+        };
+        const auto valid_bridge_row = [&](const std::string& admission) {
+          return json{{"v", 1},
+                      {"admission", admission},
+                      {"bridge_sid", bridge_sid},
+                      {"bridge_host", bridge_host},
+                      {"worker_id", worker_id},
+                      {"target_machine", container}};
+        };
+
+        // 正向：C3 join 被接受，转发给容器 host 的报文带重建后的 bridge 行、
+        // 原 C3 票据与 PoP 证据；绑定字段取自已验签 claims。
+        sent_messages.clear();
+        const std::string c3_jti = NextJti();
+        const std::string c3_raw_ticket = c3_ticket(c3_jti);
+        const json c3_request = {
+            {"type", "join_transmission"},
+            {"user_id", "C-controller"},
+            {"transmission_id", container},
+            {"ticket", c3_raw_ticket},
+            {"cnf_sig",
+             SignPop(session_key, c3_jti, container, bridge_now)},
+            {"cnf_ts", bridge_now},
+            {"bridge", valid_bridge_row(fake_admission)}};
+        negotiation.join_transmission(requester_hdl, c3_request);
+        expect(sent_messages.size() == 1,
+               "C3 hop A join sends exactly one forwarded message");
+        if (!sent_messages.empty()) {
+          const json& forwarded = sent_messages[0];
+          expect(forwarded.value("type", "") == "user_join_transmission" &&
+                     forwarded.value("status", "") == "success",
+                 "C3 hop A join through the container transmission is accepted");
+          expect(forwarded.value("transmission_id", "") == container,
+                 "C3 forwarded context keeps the container transmission id");
+          expect(forwarded.value("user_id", "") == "C-controller",
+                 "C3 forwarded context keeps the guest user id");
+          expect(forwarded.contains("bridge") &&
+                     forwarded["bridge"].is_object(),
+                 "C3 forwarded join carries the hop A bridge row");
+          if (forwarded.contains("bridge") &&
+              forwarded["bridge"].is_object()) {
+            const json& row = forwarded["bridge"];
+            expect(row.value("v", 0) == 1,
+                   "forwarded bridge row version is 1");
+            expect(row.value("admission", "") == fake_admission,
+                   "forwarded bridge row relays the C4 admission verbatim");
+            expect(row.value("bridge_sid", "") == bridge_sid,
+                   "forwarded bridge_sid comes from the verified C3 ticket");
+            expect(row.value("bridge_host", "") == bridge_host,
+                   "forwarded bridge_host comes from the verified C3 ticket");
+            expect(row.value("worker_id", "") == worker_id,
+                   "forwarded worker_id comes from the verified C3 ticket");
+            expect(row.value("target_machine", "") == container,
+                   "forwarded target_machine is the container device id");
+            expect(row.size() == 6,
+                   "forwarded bridge row only contains whitelisted fields");
+          }
+          expect(forwarded.value("ticket", "") == c3_raw_ticket,
+                 "forwarded context carries the verified raw C3 ticket for "
+                 "the container-side C4 sub binding");
+          expect(forwarded.contains("cnf_sig") &&
+                     forwarded.contains("cnf_ts"),
+                 "forwarded context carries the C3 PoP evidence");
+        }
+
+        // 注入：bridge 行里客户端额外塞入的键不转发；服务端只重建白名单字段。
+        sent_messages.clear();
+        json injected_row = valid_bridge_row(fake_admission);
+        injected_row["ticket"] = "evil-ticket";
+        injected_row["jti"] = "evil-jti";
+        injected_row["bridge"] = json{{"v", 1}};
+        injected_row["sid"] = "evil-sid";
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), injected_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "success",
+               "C3 bridge row extra keys do not reject the join");
+        if (!sent_messages.empty() && sent_messages[0].contains("bridge") &&
+            sent_messages[0]["bridge"].is_object()) {
+          const json& row = sent_messages[0]["bridge"];
+          expect(row.size() == 6 && !row.contains("ticket") &&
+                     !row.contains("jti") && !row.contains("bridge") &&
+                     !row.contains("sid"),
+                 "server rebuilds the bridge row and drops injected keys");
+        } else {
+          expect(false, "injected bridge row is still forwarded as an object");
+        }
+
+        // 绑定字段缺失时由服务端用已验签的 C3 声明补齐。
+        sent_messages.clear();
+        json sparse_row = {{"v", 1}, {"admission", fake_admission}};
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), sparse_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "success",
+               "C3 bridge row without binding fields is accepted");
+        if (!sent_messages.empty() && sent_messages[0].contains("bridge") &&
+            sent_messages[0]["bridge"].is_object()) {
+          const json& row = sent_messages[0]["bridge"];
+          expect(row.value("bridge_sid", "") == bridge_sid &&
+                     row.value("bridge_host", "") == bridge_host &&
+                     row.value("worker_id", "") == worker_id &&
+                     row.value("target_machine", "") == container,
+                 "missing bridge bindings are filled from the verified C3 "
+                 "ticket");
+        } else {
+          expect(false, "sparse bridge row is still forwarded");
+        }
+
+        // 缺 admission：行仍转发给容器，由容器侧 fail closed
+        // （BRIDGE_ADMISSION_MISSING，§6.3 第 1 步）。
+        sent_messages.clear();
+        json no_admission_row = valid_bridge_row("");
+        no_admission_row.erase("admission");
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), no_admission_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "success",
+               "C3 bridge row without admission is still forwarded");
+        if (!sent_messages.empty() && sent_messages[0].contains("bridge") &&
+            sent_messages[0]["bridge"].is_object()) {
+          const json& row = sent_messages[0]["bridge"];
+          expect(!row.contains("admission") &&
+                     row.value("bridge_sid", "") == bridge_sid,
+                 "bridge row without admission is relayed so the container "
+                 "rejects BRIDGE_ADMISSION_MISSING");
+        } else {
+          expect(false, "bridge row without admission is still forwarded");
+        }
+
+        // 畸形/与 C3 声明不一致的 bridge 行 → 服务端 fail closed
+        // （不能静默降级成无 C4 的 join）。
+        sent_messages.clear();
+        json mismatched_row = valid_bridge_row(fake_admission);
+        mismatched_row["bridge_sid"] =
+            "bs-00000000-0000-4000-8000-000000000000";
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), mismatched_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed" &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C3 bridge row with a mismatched bridge_sid is rejected");
+        sent_messages.clear();
+        mismatched_row = valid_bridge_row(fake_admission);
+        mismatched_row["target_machine"] = "999999999";
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), mismatched_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed",
+               "C3 bridge row with a mismatched target_machine is rejected");
+        sent_messages.clear();
+        json bad_version_row = valid_bridge_row(fake_admission);
+        bad_version_row["v"] = 2;
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), bad_version_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed",
+               "C3 bridge row with v != 1 is rejected");
+        sent_messages.clear();
+        json bad_admission_row = valid_bridge_row(fake_admission);
+        bad_admission_row["admission"] = 42;
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), bad_admission_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed",
+               "C3 bridge row with a non-string admission is rejected");
+        sent_messages.clear();
+        negotiation.join_transmission(
+            requester_hdl,
+            c3_join_request(NextJti(),
+                            valid_bridge_row(std::string(9000, 'a'))));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed",
+               "C3 bridge row with an oversized admission is rejected");
+        sent_messages.clear();
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), json("not-an-object")));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed",
+               "C3 join with a non-object bridge field is rejected");
+        sent_messages.clear();
+        json oversized_row = valid_bridge_row(fake_admission);
+        oversized_row["pad"] = std::string(20000, 'a');
+        negotiation.join_transmission(
+            requester_hdl, c3_join_request(NextJti(), oversized_row));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed",
+               "C3 join with an oversized bridge row is rejected");
+
+        // C3 未携带 bridge 行：保持 hop A 之前的 C3 行为（不转发、按直连处理）。
+        sent_messages.clear();
+        negotiation.join_transmission(requester_hdl,
+                                      c3_join_request(NextJti(), nullptr));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "success",
+               "C3 join without a bridge row keeps the pre-C4 path");
+        expect(!sent_messages[0].contains("bridge") &&
+                   !sent_messages[0].contains("ticket"),
+               "C3 join without a bridge row forwards no C4 context");
+
+        // 旧直连票（sub=用户）：即使 join 夹带 bridge 行也不转发，报文与以前一致。
+        sent_messages.clear();
+        const std::string legacy_jti = NextJti();
+        negotiation.join_transmission(
+            requester_hdl,
+            {{"type", "join_transmission"},
+             {"user_id", "C-controller"},
+             {"transmission_id", container},
+             {"ticket", MakeTicket(ticket_rsa, claims_for(legacy_jti))},
+             {"cnf_sig",
+              SignPop(session_key, legacy_jti, container, now)},
+             {"cnf_ts", now},
+             {"bridge", valid_bridge_row(fake_admission)}});
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "success",
+               "legacy direct ticket with a bridge row still joins");
+        expect(!sent_messages[0].contains("bridge") &&
+                   !sent_messages[0].contains("ticket"),
+               "legacy direct join forwards no bridge/C4 context");
+
         // C2 注册票不能当 join 票使用（join 路径 fail closed）。
         sent_messages.clear();
         const std::string c2_join_jti = NextJti();

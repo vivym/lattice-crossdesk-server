@@ -18,6 +18,13 @@
 
 namespace {
 
+// hop A bridge 行（bridge-ticket.md §5.2/§6.4）的边界：join 行里客户端可控的
+// `bridge` 对象上限 16 KB；C4 JWT 沿用契约 §1.3 的票据 8 KB 上限；绑定字段与
+// 票据 claims 同量级（§1.2 的冻结 ID 都远小于 256 字节）。
+constexpr size_t kMaxBridgeRowBytes = 16 * 1024;
+constexpr size_t kMaxBridgeAdmissionBytes = 8192;
+constexpr size_t kMaxBridgeBindingBytes = 256;
+
 int64_t NowUnixSeconds() {
   return std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch())
@@ -105,6 +112,57 @@ std::string PasswordFingerprint(const std::string& password) {
     stream << std::setw(2) << static_cast<unsigned int>(byte);
   }
   return stream.str();
+}
+
+// hop A（bridge-ticket.md §5.2/§6.4）：worker 在 C3 join 顶层的 `bridge`
+// 对象里携带 C4 admission 与绑定字段。C3 票据已由 ticket_verifier 验签，
+// bridge_sid/bridge_host/worker_id/target_machine 因此只取票据声明；
+// join 行里的同名字段只用于比对（不一致 → fail closed），不直接透传，客户端
+// 额外塞入的键也一律丢弃（防注入）。重建结果只有白名单字段：
+//   {v:1, admission(可选), bridge_sid, bridge_host, worker_id, target_machine}
+// admission 对信令端是不透明令牌：签名/claims/一次性由容器侧 §6.3 离线校验，
+// 这里只做类型与长度边界检查（契约 §1.3 票据最大 8 KB）。
+bool BuildBridgeJoinRow(const json& bridge_field,
+                        const crossdesk::ticket::Result& ticket, json* row,
+                        std::string* reason) {
+  const auto reject = [reason](const std::string& why) {
+    if (reason) *reason = why;
+    return false;
+  };
+  if (!bridge_field.is_object()) return reject("bridge row is not an object");
+  const auto version = bridge_field.find("v");
+  if (version == bridge_field.end() || !version->is_number_integer() ||
+      version->get<int64_t>() != 1)
+    return reject("bridge row version is not 1");
+  const auto binding_matches = [&bridge_field](const char* key,
+                                               const std::string& expected) {
+    const auto it = bridge_field.find(key);
+    if (it == bridge_field.end()) return true;
+    if (!it->is_string()) return false;
+    const std::string& value = it->get_ref<const std::string&>();
+    return value.size() <= kMaxBridgeBindingBytes && value == expected;
+  };
+  if (!binding_matches("bridge_sid", ticket.bridge_sid) ||
+      !binding_matches("bridge_host", ticket.bridge_host) ||
+      !binding_matches("worker_id", ticket.worker_id) ||
+      !binding_matches("target_machine", ticket.target_machine))
+    return reject("bridge row bindings do not match the verified C3 ticket");
+  json admission = nullptr;
+  if (const auto it = bridge_field.find("admission");
+      it != bridge_field.end()) {
+    if (!it->is_string()) return reject("bridge admission is not a string");
+    const std::string& token = it->get_ref<const std::string&>();
+    if (token.empty() || token.size() > kMaxBridgeAdmissionBytes)
+      return reject("bridge admission length is invalid");
+    admission = token;
+  }
+  *row = json{{"v", 1},
+              {"bridge_sid", ticket.bridge_sid},
+              {"bridge_host", ticket.bridge_host},
+              {"worker_id", ticket.worker_id},
+              {"target_machine", ticket.target_machine}};
+  if (!admission.is_null()) (*row)["admission"] = admission;
+  return true;
 }
 
 }  // namespace
@@ -797,6 +855,18 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
   if (const auto field = j.find("cnf_ts");
       field != j.end() && field->is_number_integer())
     cnf_ts = field->get<int64_t>();
+  // hop A（bridge-ticket.md §5.2/§6.4）：worker 把 C4 admission 与绑定字段放在
+  // join 顶层的 `bridge` 对象里。这里只做有界拷贝（避免把任意大的客户端对象
+  // 带进凭证 worker 闭包）；是否可信由验签后的 C3 路径判定。旧直连路径忽略该
+  // 字段，报文保持逐字节不变；非对象/超限也保留 present 标记，C3 路径 fail
+  // closed 而不是静默丢弃 C4。
+  const bool bridge_field_present = j.contains("bridge");
+  json bridge_field = nullptr;
+  if (bridge_field_present) {
+    const auto field = j.find("bridge");
+    if (field->is_object() && field->dump().size() <= kMaxBridgeRowBytes)
+      bridge_field = *field;
+  }
 
   const bool ticket_join = !ticket.empty();
   // 默认 ticket-only（契约 §5 第 1 步）：没有 ticket 字段就拒绝口令 join。
@@ -849,14 +919,16 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
     RunCredentialWork(
         hdl, source_address, failure,
         [this, hdl, transmission_id, user_id, request_id, ticket, cnf_sig,
-         cnf_ts, failure]() -> std::function<void()> {
+         cnf_ts, failure, bridge_field_present, bridge_field]()
+            -> std::function<void()> {
           crossdesk::ticket::PopProof proof;
           proof.cnf_sig = cnf_sig;
           proof.cnf_ts = cnf_ts;
           const auto result =
               crossdesk::ticket::Verify(ticket, transmission_id, proof);
           return [this, hdl, transmission_id, user_id, request_id, ticket,
-                  cnf_sig, cnf_ts, result, failure]() mutable {
+                  cnf_sig, cnf_ts, result, failure, bridge_field_present,
+                  bridge_field]() mutable {
             if (hdl.expired() ||
                 transmission_manager_->GetUserId(hdl) != user_id)
               return;
@@ -913,15 +985,41 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
                 "jti={} sid={} machine={} bridge={}",
                 transmission_id, user_id, result.user_id, result.jti,
                 result.sid, result.machine, result.is_bridge());
-            VerifiedJoin verified;
-            if (result.is_bridge()) {
-              verified.ticket = result;
-              verified.raw_ticket = ticket;
-              verified.cnf_sig = cnf_sig;
-              verified.cnf_ts = cnf_ts;
+            // hop A（bridge-ticket.md §5.2/§6.4）：C3 join 若携带 `bridge` 行，
+            // 用已验签的 C3 声明重建后转发给容器 host；行内字段与票据声明
+            // 不一致/形状非法 → fail closed（不静默降级成无 C4 的直连 join）。
+            // 未携带 bridge 行时保持 C3 既有行为（不转发，容器按直连处理）。
+            json bridge_row = nullptr;
+            if (result.is_container_join() && bridge_field_present) {
+              std::string bridge_reason;
+              if (!BuildBridgeJoinRow(bridge_field, result, &bridge_row,
+                                      &bridge_reason)) {
+                SetFailure(failure, "TICKET_INVALID",
+                           "Ticket verification failed");
+                LOG_WARN(
+                    "join_transmission rejected: invalid C3 bridge row "
+                    "transmission={} user={} jti={} bridge_sid={} reason={}",
+                    transmission_id, user_id, result.jti, result.bridge_sid,
+                    bridge_reason);
+                send_msg_(hdl, failure);
+                return;
+              }
+              LOG_INFO(
+                  "join_transmission relaying hop A bridge row: "
+                  "transmission={} user={} jti={} bridge_sid={} bridge_host={} "
+                  "worker_id={} target_machine={} has_admission={}",
+                  transmission_id, user_id, result.jti, result.bridge_sid,
+                  result.bridge_host, result.worker_id, result.target_machine,
+                  bridge_row.contains("admission"));
             }
+            VerifiedJoin verified;
+            verified.ticket = result;
+            verified.raw_ticket = ticket;
+            verified.cnf_sig = cnf_sig;
+            verified.cnf_ts = cnf_ts;
+            verified.bridge_row = std::move(bridge_row);
             FinishJoin(hdl, transmission_id, user_id, request_id, true,
-                       failure, result.is_bridge() ? &verified : nullptr);
+                       failure, &verified);
           };
         },
         dispatch);
@@ -989,8 +1087,7 @@ void SignalNegotiation::FinishJoin(websocketpp::connection_hdl hdl,
                   {"status", "success"}};
 
   // bridge-ticket §3.4 末：向 bridge host 转发**已验证**的 join 上下文
-  // （原票 + PoP 证据 + bridge 声明），供 host 做 §3.5 二次绑定校验。只对
-  // C1 路径发送；旧直连/C3 路径的报文与以前逐字节一致（host 忽略未知字段）。
+  // （原票 + PoP 证据 + bridge 声明），供 host 做 §3.5 二次绑定校验。
   if (verified != nullptr && verified->ticket.is_bridge()) {
     const auto& ticket = verified->ticket;
     message["bridge"] = true;
@@ -1006,6 +1103,17 @@ void SignalNegotiation::FinishJoin(websocketpp::connection_hdl hdl,
     message["target_machine"] = ticket.target_machine;
     message["perms"] = ticket.perms;
     message["exp"] = ticket.exp;
+  } else if (verified != nullptr && verified->ticket.is_container_join() &&
+             verified->bridge_row.is_object()) {
+    // hop A（bridge-ticket.md §5.2/§6.4）：C3 join 的容器 host 不是 bridge
+    // host，没有 C1 二次绑定上下文；这里只转发容器 C4 admission 钩子需要的
+    // **已验证**数据：服务端重建的 `bridge` 行 + 已验签的原 C3 票据（容器用
+    // 它做 C4.sub == ticket.sub 绑定）+ PoP 证据。旧直连路径不进入本分支，
+    // 报文与以前逐字节一致（未知字段对旧 host 是 additive 的）。
+    message["bridge"] = verified->bridge_row;
+    message["ticket"] = verified->raw_ticket;
+    if (!verified->cnf_sig.empty()) message["cnf_sig"] = verified->cnf_sig;
+    if (verified->cnf_ts > 0) message["cnf_ts"] = verified->cnf_ts;
   }
 
   deliveries_.erase(key);

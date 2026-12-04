@@ -102,11 +102,15 @@ class SignalNegotiation {
   };
 
   // 已验签的 join 上下文：bridge C1 路径下随 user_join_transmission 转发给
-  // bridge host 做二次绑定校验（bridge-ticket.md §3.4 末、§3.5 数据源 B）。
+  // bridge host 做二次绑定校验（bridge-ticket.md §3.4 末、§3.5 数据源 B）；
+  // hop A 的 C3 路径下随 user_join_transmission 转发给容器 host 做 C4 admission
+  // 校验（§5.2/§6.4）。bridge_row 只在 C3 join 携带了 `bridge` 行时非空，且
+  // 由服务端用已验签的 C3 声明重建（只含白名单字段，客户端注入值不转发）。
   struct VerifiedJoin {
     crossdesk::ticket::Result ticket;
     std::string raw_ticket, cnf_sig;
     int64_t cnf_ts = 0;
+    json bridge_row = nullptr;
   };
 
   // 一条 bridge rendezvous 注册的归属（用于注销/断连/超时清理与鉴权）。
@@ -148,8 +152,9 @@ class SignalNegotiation {
                          CredentialWork work,
                          const CredentialDispatch& dispatch);
   // Join 收尾：票据或口令认证通过后绑定 guest、登记会话并通知 host。
-  // ticket_join 只用于结构化日志里的认证来源；verified 非空时把 §3.4 末的
-  // 已验证 join 上下文（原票 + cnf_sig/cnf_ts + bridge 声明）转发给 host。
+  // ticket_join 只用于结构化日志里的认证来源；verified 非空时把已验证的 join
+  // 上下文转发给 host：C1 路径转发 §3.4 末的二次绑定上下文，C3 路径转发
+  // §5.2/§6.4 的 hop A `bridge` 行（含 C4 admission）。
   void FinishJoin(websocketpp::connection_hdl hdl,
                   const std::string& transmission_id,
                   const std::string& user_id, const std::string& request_id,
