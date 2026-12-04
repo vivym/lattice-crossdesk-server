@@ -187,6 +187,7 @@ RegisterResult RendezvousRegistry::Register(const Registration& registration,
   entries_[registration.rendezvous] = std::move(entry);
   used_c2_jti_[registration.c2_jti] = c2_jti_expires_at;
   result.error = RegisterError::kNone;
+  result.expires_at = now + kMaxRegistrationLifetimeSeconds;
   return result;
 }
 
@@ -230,6 +231,14 @@ JoinCheck RendezvousRegistry::CheckJoin(
 size_t RendezvousRegistry::Size() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return entries_.size();
+}
+
+size_t RendezvousRegistry::Sweep(int64_t now) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const size_t before = entries_.size() + used_c2_jti_.size();
+  SweepLocked(now);
+  inserts_since_sweep_ = 0;
+  return before - (entries_.size() + used_c2_jti_.size());
 }
 
 }  // namespace crossdesk::bridge

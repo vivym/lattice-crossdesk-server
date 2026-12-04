@@ -18,6 +18,7 @@
 #include "device_auth_limiter.h"
 #include "device_db_manager.h"
 #include "ice_server_config_issuer.h"
+#include "ticket_verifier.h"
 #include "transmission_manager.h"
 #include "turn_credentials.h"
 
@@ -61,6 +62,18 @@ class SignalNegotiation {
   bool join_transmission(websocketpp::connection_hdl hdl, const json& j,
                          const std::string& source_address = "",
                          const CredentialDispatch& dispatch = {});
+  // bridge host 注册/注销 rendezvous（bridge-ticket.md §4.2）：
+  //   register_bridge_transmission   {type, ticket(C2), cnf_sig, cnf_ts}
+  //   unregister_bridge_transmission {type, transmission_id}
+  // 注册成功后 host 被绑定到该 rendezvous 的 transmission，C1 join 校验
+  // （§3.4 #11/#12）与 join 上下文转发（§3.4 末）随后生效；注销/连接断开/
+  // 定期 tick 都会清理注册。旧直连（aud=crossdesk-host）路径不受影响。
+  bool register_bridge_transmission(websocketpp::connection_hdl hdl,
+                                    const json& j,
+                                    const std::string& source_address = "",
+                                    const CredentialDispatch& dispatch = {});
+  bool unregister_bridge_transmission(websocketpp::connection_hdl hdl,
+                                      const json& j);
   void TickJoinDeliveries(const std::function<void(websocketpp::connection_hdl)>& probe);
   void ForgetSignalingHandle(websocketpp::connection_hdl hdl);
   bool FirstFrame(websocketpp::connection_hdl guest, const json& report);
@@ -86,6 +99,19 @@ class SignalNegotiation {
   struct PasswordChangeResult {
     std::string password_fingerprint;
     json response;
+  };
+
+  // 已验签的 join 上下文：bridge C1 路径下随 user_join_transmission 转发给
+  // bridge host 做二次绑定校验（bridge-ticket.md §3.4 末、§3.5 数据源 B）。
+  struct VerifiedJoin {
+    crossdesk::ticket::Result ticket;
+    std::string raw_ticket, cnf_sig;
+    int64_t cnf_ts = 0;
+  };
+
+  // 一条 bridge rendezvous 注册的归属（用于注销/断连/超时清理与鉴权）。
+  struct BridgeSessionOwner {
+    std::string rendezvous, bridge_host, host_user;
   };
 
   bool IsAuthorizedPeerSignal(websocketpp::connection_hdl hdl,
@@ -122,11 +148,22 @@ class SignalNegotiation {
                          CredentialWork work,
                          const CredentialDispatch& dispatch);
   // Join 收尾：票据或口令认证通过后绑定 guest、登记会话并通知 host。
-  // ticket_join 只用于结构化日志里的认证来源。
+  // ticket_join 只用于结构化日志里的认证来源；verified 非空时把 §3.4 末的
+  // 已验证 join 上下文（原票 + cnf_sig/cnf_ts + bridge 声明）转发给 host。
   void FinishJoin(websocketpp::connection_hdl hdl,
                   const std::string& transmission_id,
                   const std::string& user_id, const std::string& request_id,
-                  bool ticket_join, json failure);
+                  bool ticket_join, json failure,
+                  const VerifiedJoin* verified = nullptr);
+
+  // bridge 注册清理：registry 记录 + host 绑定 + 归属跟踪 + 投递状态。
+  void ReleaseBridgeSession(const BridgeSessionOwner& owner);
+  void ForgetBridgeSessions(websocketpp::connection_hdl hdl);
+  void ForgetBridgeSession(const std::string& rendezvous,
+                           const std::string& host_user);
+  void SweepBridgeSessions();
+  void TrackBridgeSession(websocketpp::connection_hdl hdl,
+                          const BridgeSessionOwner& owner);
 
   std::shared_ptr<TransmissionManager> transmission_manager_;
   DeviceDBManager* device_db_manager_;
@@ -158,6 +195,11 @@ class SignalNegotiation {
   };
   using DeliveryKey = std::pair<std::string, std::string>;  // transmission, guest ID
   std::map<DeliveryKey, Delivery> deliveries_;  // Application worker only.
+  // bridge rendezvous 注册归属：connection → 该连接注册的 rendezvous。用于
+  // 注销、连接断开清理与"只有注册者可撤销"的鉴权；application worker only。
+  std::map<websocketpp::connection_hdl, std::vector<BridgeSessionOwner>,
+           std::owner_less<websocketpp::connection_hdl>>
+      bridge_sessions_;
   uint64_t delivery_sequence_ = 0, receipts_ = 0, delivery_timeouts_ = 0, first_frames_ = 0;
   std::vector<int64_t> frame_times_ms_, receipt_times_ms_;
   std::set<websocketpp::connection_hdl, std::owner_less<websocketpp::connection_hdl>> receipt_hosts_;

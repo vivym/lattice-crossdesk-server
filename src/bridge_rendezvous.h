@@ -59,6 +59,9 @@ const char* RegisterErrorCode(RegisterError error);
 struct RegisterResult {
   RegisterError error = RegisterError::kNone;
   std::string reason;  // 服务端日志用细分原因（不返回客户端）
+  // 注册记录的保留截止时间（Unix 秒）；成功时填 `register_bridge_transmission`
+  // 响应的 expires_at（契约 §4.2）。记录与会话同寿，这是服务端防御上限。
+  int64_t expires_at = 0;
   bool ok() const { return error == RegisterError::kNone; }
 };
 
@@ -97,6 +100,10 @@ class RendezvousRegistry {
 
   // 测试/运维：当前注册数量。
   size_t Size() const;
+
+  // 清理过期记录（C2 jti 去重窗口 + 防御性注册保留上限），返回删除的记录数。
+  // 调用方在周期性维护 tick（join delivery tick）里调用，用于注销/超时清理。
+  size_t Sweep(int64_t now);
 
  private:
   RendezvousRegistry() = default;

@@ -1751,6 +1751,14 @@ void SignalServer::ProcessMessage(
         valid = signal_negotiation_->join_transmission(hdl, j, state->source_address,
                                                dispatch);
         break;
+      case "register_bridge_transmission"_H:
+        // bridge host 注册 rendezvous（C2 + PoP，bridge-ticket.md §4.2）。
+        valid = signal_negotiation_->register_bridge_transmission(
+            hdl, j, state->source_address, dispatch);
+        break;
+      case "unregister_bridge_transmission"_H:
+        valid = signal_negotiation_->unregister_bridge_transmission(hdl, j);
+        break;
       case "join_first_frame"_H:
         valid = signal_negotiation_->FirstFrame(hdl, j);
         break;

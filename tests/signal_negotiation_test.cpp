@@ -5,6 +5,7 @@
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "device_db_manager.h"
+#include "bridge_rendezvous.h"
 #include "transmission_manager.h"
 
 namespace {
@@ -150,9 +152,26 @@ std::string SignPop(const Pkey& signer, const std::string& jti,
   return B64UrlEncode(SignEd25519(signer, Canonical(jti, machine, cnf_ts)));
 }
 
+// bridge-ticket.md §3.6/§4.1：C1/C2 的 v2 PoP canonical。
+std::string BridgeCanonical(const std::string& jti, const std::string& machine,
+                            const std::string& bridge_sid,
+                            const std::string& target_machine, int64_t cnf_ts) {
+  return "lattice-pop-bridge-v1\n" + jti + "\n" + machine + "\n" + bridge_sid +
+         "\n" + target_machine + "\n" + std::to_string(cnf_ts);
+}
+
+std::string SignBridgePop(const Pkey& signer, const std::string& jti,
+                          const std::string& machine,
+                          const std::string& bridge_sid,
+                          const std::string& target_machine, int64_t cnf_ts) {
+  return B64UrlEncode(SignEd25519(
+      signer, BridgeCanonical(jti, machine, bridge_sid, target_machine, cnf_ts)));
+}
+
 }  // namespace
 
 int main() {
+  int checks = 0;
   int failures = 0;
 
   // 默认 ticket-only：清掉外部环境可能带入的票据配置/实验开关。
@@ -161,7 +180,9 @@ int main() {
   unsetenv("CROSSDESK_TICKET_KID");
   unsetenv("CROSSDESK_TICKET_ISSUER");
 
-  auto expect = [&failures](bool condition, const std::string& message) {
+  auto expect = [&checks, &failures](bool condition,
+                                     const std::string& message) {
+    ++checks;
     if (!condition) {
       std::cerr << "FAIL: " << message << std::endl;
       ++failures;
@@ -466,6 +487,10 @@ int main() {
                "ticket + PoP join is accepted");
         expect(sent_messages[0].value("user_id", "") == "C-controller",
                "ticket join binds the authenticated guest");
+        expect(!sent_messages[0].contains("ticket") &&
+                   !sent_messages[0].contains("bridge_sid") &&
+                   !sent_messages[0].contains("bridge"),
+               "legacy direct join forwards no bridge join context");
       }
 
       // 同一票据重复 join → jti 去重（进程内）。
@@ -499,6 +524,338 @@ int main() {
       expect(sent_messages.size() == 1 &&
                  sent_messages[0].value("error_code", "") == "CNF_STALE",
              "stale cnf_ts is rejected as CNF_STALE");
+
+      // ---- bridge 信令接线：C2 注册 → C1 join 校验 → join context 转发 ----
+      // 契约：contracts/bridge-ticket.md §3.4 #4/#11/#12、§4.2。
+      {
+        using crossdesk::bridge::RendezvousRegistry;
+        RendezvousRegistry& registry = RendezvousRegistry::Instance();
+        const int64_t bridge_now = NowSeconds();
+        const std::string rendezvous = "brg-Q6FU0K7znAnQlKfrZZR2ag";
+        const std::string unregistered = "brg-1111111111111111111111";
+        const std::string bridge_sid =
+            "bs-7f3a1c2e-0d4b-4c6a-9e8f-2a5b7c9d1e3f";
+        const std::string bridge_host = "bh-3e9c1a72b4f08d51";
+        const std::string worker_id = "w-1a2b3c4d";
+        const std::string target_machine = "456064246";
+        const std::string session_sid = "sid-bridge-e2e";
+
+        const auto c2_claims = [&](const std::string& jti_value) {
+          return json{{"iss", "https://issuer.test"},
+                      {"aud", "crossdesk-bridge-host"},
+                      {"sub", std::string("bridge:") + bridge_host},
+                      {"sid", session_sid},
+                      {"bridge_sid", bridge_sid},
+                      {"bridge_host", bridge_host},
+                      {"worker_id", worker_id},
+                      {"machine", rendezvous},
+                      {"target_machine", target_machine},
+                      {"jti", jti_value},
+                      {"cnf", CnfJwk(session_key)},
+                      {"iat", bridge_now - 1},
+                      {"nbf", bridge_now - 1},
+                      {"exp", bridge_now + 60}};
+        };
+        const auto register_request = [&](const std::string& jti_value,
+                                          int64_t cnf_ts) {
+          return json{{"type", "register_bridge_transmission"},
+                      {"ticket", MakeTicket(ticket_rsa, c2_claims(jti_value))},
+                      {"cnf_sig", SignBridgePop(session_key, jti_value,
+                                                rendezvous, bridge_sid,
+                                                target_machine, cnf_ts)},
+                      {"cnf_ts", cnf_ts}};
+        };
+
+        // 未登录连接不能注册（bridge host 必须先在信令上完成设备登录）。
+        auto anonymous_connection = std::make_shared<int>(30);
+        websocketpp::connection_hdl anonymous_hdl(anonymous_connection);
+        sent_messages.clear();
+        negotiation.register_bridge_transmission(
+            anonymous_hdl, register_request(NextJti(), bridge_now));
+        expect(sent_messages.size() == 1 &&
+                   !sent_messages[0].value("ok", true) &&
+                   sent_messages[0].value("error_code", "") ==
+                       "NOT_AUTHENTICATED",
+               "unauthenticated connection cannot register a bridge "
+               "rendezvous");
+
+        // 缺 ticket → TICKET_REQUIRED。
+        sent_messages.clear();
+        negotiation.register_bridge_transmission(
+            authenticated_hdl,
+            {{"type", "register_bridge_transmission"},
+             {"cnf_sig", "AAAA"},
+             {"cnf_ts", bridge_now}});
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("error_code", "") ==
+                       "TICKET_REQUIRED",
+               "bridge registration without a ticket is TICKET_REQUIRED");
+
+        // 注册成功：注册表记录 + host→rendezvous 绑定 + §4.2 响应字段。
+        sent_messages.clear();
+        const std::string c2_jti = NextJti();
+        negotiation.register_bridge_transmission(
+            authenticated_hdl, register_request(c2_jti, bridge_now));
+        expect(sent_messages.size() == 1,
+               "bridge registration sends one result");
+        if (!sent_messages.empty()) {
+          expect(sent_messages[0].value("type", "") ==
+                     "register_bridge_transmission_result",
+                 "registration response has the §4.2 result type");
+          expect(sent_messages[0].value("ok", false),
+                 "C2 registration with a valid host ticket succeeds");
+          expect(sent_messages[0].value("transmission_id", "") == rendezvous,
+                 "registration response returns the rendezvous id");
+          expect(sent_messages[0].value("expires_at", int64_t{0}) > bridge_now,
+                 "registration response returns a future expires_at");
+        }
+        expect(registry.Size() == 1,
+               "signaling registration lands in the rendezvous registry");
+        expect(transmission->GetHostIdOfTransmission(rendezvous) ==
+                   offline_host.device_id,
+               "bridge host is bound to the rendezvous transmission");
+        // 周期 tick 的清理只针对过期/断连，不能清掉仍有效的注册。
+        negotiation.TickJoinDeliveries(
+            [](websocketpp::connection_hdl) {});
+        expect(registry.Size() == 1,
+               "periodic tick keeps live bridge registrations");
+
+        // C1 join：验签 + 元组一致 → 绑定 guest 并转发 §3.4 末的 join context。
+        const auto c1_claims = [&](const std::string& jti_value,
+                                   const std::string& machine,
+                                   const std::string& sid_value,
+                                   const std::string& target) {
+          return json{{"iss", "https://issuer.test"},
+                      {"aud", "crossdesk-bridge"},
+                      {"sub", "C-controller"},
+                      {"sid", sid_value},
+                      {"bridge_sid", bridge_sid},
+                      {"bridge_host", bridge_host},
+                      {"worker_id", worker_id},
+                      {"machine", machine},
+                      {"target_machine", target},
+                      {"jti", jti_value},
+                      {"perms", {"view", "input"}},
+                      {"transport", "bridge"},
+                      {"cnf", CnfJwk(session_key)},
+                      {"iat", bridge_now - 1},
+                      {"nbf", bridge_now - 1},
+                      {"exp", bridge_now + 300}};
+        };
+        const auto join_request = [&](const std::string& machine,
+                                      const std::string& jti_value,
+                                      const std::string& sid_value,
+                                      const std::string& target) {
+          return json{
+              {"type", "join_transmission"},
+              {"user_id", "C-controller"},
+              {"transmission_id", machine},
+              {"ticket",
+               MakeTicket(ticket_rsa,
+                          c1_claims(jti_value, machine, sid_value, target))},
+              {"cnf_sig", SignBridgePop(session_key, jti_value, machine,
+                                        bridge_sid, target, bridge_now)},
+              {"cnf_ts", bridge_now}};
+        };
+
+        sent_messages.clear();
+        const std::string c1_jti = NextJti();
+        negotiation.join_transmission(
+            requester_hdl,
+            join_request(rendezvous, c1_jti, session_sid, target_machine));
+        expect(sent_messages.size() == 1,
+               "bridge join sends exactly one forwarded message");
+        if (!sent_messages.empty()) {
+          const json& forwarded = sent_messages[0];
+          expect(forwarded.value("type", "") == "user_join_transmission" &&
+                     forwarded.value("status", "") == "success",
+                 "C1 join through a registered rendezvous is accepted");
+          expect(forwarded.value("bridge", false),
+                 "forwarded join context is flagged as bridge");
+          expect(forwarded.value("transmission_id", "") == rendezvous,
+                 "forwarded context carries the rendezvous id");
+          expect(forwarded.value("user_id", "") == "C-controller",
+                 "forwarded context carries the joined user id");
+          expect(forwarded.value("jti", "") == c1_jti,
+                 "forwarded context carries the C1 jti");
+          expect(forwarded.value("sub", "") == "C-controller",
+                 "forwarded context carries the C1 sub");
+          expect(forwarded.value("sid", "") == session_sid,
+                 "forwarded context carries the desktop sid");
+          expect(forwarded.value("bridge_sid", "") == bridge_sid,
+                 "forwarded context carries bridge_sid");
+          expect(forwarded.value("bridge_host", "") == bridge_host,
+                 "forwarded context carries bridge_host");
+          expect(forwarded.value("worker_id", "") == worker_id,
+                 "forwarded context carries worker_id");
+          expect(forwarded.value("target_machine", "") == target_machine,
+                 "forwarded context carries target_machine");
+          expect(forwarded.contains("ticket") &&
+                     forwarded["ticket"].is_string() &&
+                     !forwarded["ticket"].get<std::string>().empty(),
+                 "forwarded context carries the raw C1 ticket for bridge "
+                 "re-verification");
+          expect(forwarded.contains("cnf_sig") &&
+                     forwarded.contains("cnf_ts"),
+                 "forwarded context carries the PoP evidence");
+          expect(forwarded.contains("perms") &&
+                     forwarded["perms"].is_array(),
+                 "forwarded context carries the frozen perms");
+          expect(forwarded.value("exp", int64_t{0}) == bridge_now + 300,
+                 "forwarded context carries the C1 exp");
+        }
+        expect(transmission->IsConnectionInTransmission(requester_hdl,
+                                                       rendezvous),
+               "C1 join binds the guest to the rendezvous transmission");
+
+        // C1 未注册 → 服务端拒绝（§3.4 #4）。
+        sent_messages.clear();
+        negotiation.join_transmission(
+            requester_hdl, join_request(unregistered, NextJti(), session_sid,
+                                        target_machine));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("status", "") == "failed" &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C1 for an unregistered rendezvous is rejected");
+
+        // C1 元组不一致（sid / target_machine）→ TICKET_INVALID（§3.4 #11）。
+        sent_messages.clear();
+        negotiation.join_transmission(
+            requester_hdl,
+            join_request(rendezvous, NextJti(), "sid-other", target_machine));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C1 with a mismatched sid is rejected");
+        sent_messages.clear();
+        negotiation.join_transmission(
+            requester_hdl,
+            join_request(rendezvous, NextJti(), session_sid, "999999999"));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C1 with a mismatched target_machine is rejected");
+
+        // C2 注册票不能当 join 票使用（join 路径 fail closed）。
+        sent_messages.clear();
+        const std::string c2_join_jti = NextJti();
+        negotiation.join_transmission(
+            requester_hdl,
+            {{"type", "join_transmission"},
+             {"user_id", "C-controller"},
+             {"transmission_id", rendezvous},
+             {"ticket", MakeTicket(ticket_rsa, c2_claims(c2_join_jti))},
+             {"cnf_sig", SignBridgePop(session_key, c2_join_jti, rendezvous,
+                                       bridge_sid, target_machine, bridge_now)},
+             {"cnf_ts", bridge_now}});
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C2 registration ticket cannot be used to join");
+
+        // C1 票不能用于注册（register 路径 fail closed）。
+        sent_messages.clear();
+        const std::string c1_as_c2_jti = NextJti();
+        negotiation.register_bridge_transmission(
+            authenticated_hdl,
+            {{"type", "register_bridge_transmission"},
+             {"ticket", MakeTicket(ticket_rsa,
+                                   c1_claims(c1_as_c2_jti, rendezvous,
+                                             session_sid, target_machine))},
+             {"cnf_sig", SignBridgePop(session_key, c1_as_c2_jti, rendezvous,
+                                       bridge_sid, target_machine, bridge_now)},
+             {"cnf_ts", bridge_now}});
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C1 ticket cannot register a bridge rendezvous");
+
+        // C2 jti 一次性：同一注册票重放 → TICKET_REPLAY。
+        sent_messages.clear();
+        const json re_register = register_request(NextJti(), bridge_now);
+        negotiation.register_bridge_transmission(authenticated_hdl,
+                                                 re_register);
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("ok", false),
+               "the same host can re-register with a new C2 jti (reconnect)");
+        expect(registry.Size() == 1,
+               "re-registration keeps a single rendezvous record");
+        sent_messages.clear();
+        negotiation.register_bridge_transmission(authenticated_hdl,
+                                                 re_register);
+        expect(sent_messages.size() == 1 &&
+                   !sent_messages[0].value("ok", true) &&
+                   sent_messages[0].value("error_code", "") == "TICKET_REPLAY",
+               "replayed C2 jti is rejected as TICKET_REPLAY");
+
+        // 一人一主：别的 host 不能注册同一 rendezvous。
+        auto second_host_connection = std::make_shared<int>(40);
+        websocketpp::connection_hdl second_host_hdl(second_host_connection);
+        transmission->BindUserToWsHandle("700000001", second_host_hdl);
+        transmission->BindHostToTransmission("700000001", "700000001");
+        const std::string other_bridge_host = "bh-0123456789abcdef";
+        sent_messages.clear();
+        const std::string conflict_jti = NextJti();
+        json conflict_claims = c2_claims(conflict_jti);
+        conflict_claims["bridge_host"] = other_bridge_host;
+        conflict_claims["sub"] = std::string("bridge:") + other_bridge_host;
+        negotiation.register_bridge_transmission(
+            second_host_hdl,
+            {{"type", "register_bridge_transmission"},
+             {"ticket", MakeTicket(ticket_rsa, conflict_claims)},
+             {"cnf_sig", SignBridgePop(session_key, conflict_jti, rendezvous,
+                                       bridge_sid, target_machine, bridge_now)},
+             {"cnf_ts", bridge_now}});
+        expect(sent_messages.size() == 1 &&
+                   !sent_messages[0].value("ok", true) &&
+                   sent_messages[0].value("error_code", "") ==
+                       "BRIDGE_RENDEZVOUS_CONFLICT",
+               "another host cannot register the same rendezvous");
+
+        // 非注册者不能注销（防伪造注销抢会话）。
+        sent_messages.clear();
+        negotiation.unregister_bridge_transmission(
+            second_host_hdl,
+            {{"type", "unregister_bridge_transmission"},
+             {"transmission_id", rendezvous}});
+        expect(sent_messages.size() == 1 &&
+                   !sent_messages[0].value("ok", true) &&
+                   sent_messages[0].value("error_code", "") ==
+                       "BRIDGE_SESSION_MISMATCH",
+               "a foreign host cannot unregister the rendezvous");
+        expect(registry.Size() == 1,
+               "a rejected unregister keeps the registration");
+
+        // 注销：注册表、host 绑定与投递状态一起清理；随后 C1 join 被拒。
+        sent_messages.clear();
+        negotiation.unregister_bridge_transmission(
+            authenticated_hdl,
+            {{"type", "unregister_bridge_transmission"},
+             {"transmission_id", rendezvous}});
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("ok", false),
+               "the registering host can unregister the rendezvous");
+        expect(registry.Size() == 0,
+               "unregister removes the rendezvous registry record");
+        expect(transmission->GetHostIdOfTransmission(rendezvous).empty(),
+               "unregister releases the rendezvous transmission binding");
+        sent_messages.clear();
+        negotiation.join_transmission(
+            requester_hdl,
+            join_request(rendezvous, NextJti(), session_sid, target_machine));
+        expect(sent_messages.size() == 1 &&
+                   sent_messages[0].value("error_code", "") == "TICKET_INVALID",
+               "C1 join after unregister is rejected");
+
+        // 断连清理：host 连接关闭（QueueSessionCleanup 的 ForgetSignalingHandle
+        // 钩子）会注销注册并释放 transmission 绑定。
+        sent_messages.clear();
+        negotiation.register_bridge_transmission(
+            authenticated_hdl, register_request(NextJti(), bridge_now));
+        expect(registry.Size() == 1,
+               "bridge rendezvous is registered again after reconnect");
+        negotiation.ForgetSignalingHandle(authenticated_hdl);
+        expect(registry.Size() == 0,
+               "host disconnect unregisters the rendezvous");
+        expect(transmission->GetHostIdOfTransmission(rendezvous).empty(),
+               "host disconnect releases the rendezvous transmission");
+      }
     }
     unsetenv("CROSSDESK_TICKET_PUBKEY_FILE");
     std::filesystem::remove_all(ticket_dir);
@@ -508,9 +865,12 @@ int main() {
   std::filesystem::remove(db_path);
 
   if (failures > 0) {
-    std::cerr << failures << " failure(s)" << std::endl;
+    std::cerr << failures << " failure(s) out of " << checks << " checks"
+              << std::endl;
     return 1;
   }
+  std::cout << "signal_negotiation_test: " << checks << " checks passed"
+            << std::endl;
 
   return 0;
 }

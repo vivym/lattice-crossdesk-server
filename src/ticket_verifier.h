@@ -7,9 +7,10 @@
 //   - 票据 cnf 声明客户端会话的 Ed25519 公钥（OKP JWK）；join 时客户端用
 //     对应私钥对 canonical 签名，本模块验签，因此只拿到票据（没有私钥）无法使用；
 //   - **PoP canonical 按 aud 选择**（bridge-ticket.md §10.1）：
-//       aud=crossdesk-host    → "lattice-pop-v1"（v1，直连/C3，旧行为不变）
-//       aud=crossdesk-bridge  → "lattice-pop-bridge-v1"（v2，C1：jti/machine/
-//                               bridge_sid/target_machine/cnf_ts，端到端绑定）
+//       aud=crossdesk-host        → "lattice-pop-v1"（v1，直连/C3，旧行为不变）
+//       aud=crossdesk-bridge      → "lattice-pop-bridge-v1"（v2，C1：jti/machine/
+//                                    bridge_sid/target_machine/cnf_ts，端到端绑定）
+//       aud=crossdesk-bridge-host → 同一 v2 canonical（C2 注册票，§4.1/§10.1）
 //     用错 canonical 必然验签失败（向量 v1-canonical-confusion）；
 //   - jti 去重是进程内 TTL 缓存：只做重复提交去重，不是安全边界，重启丢失
 //     不影响安全性（ticket.md §6）。
@@ -26,10 +27,12 @@
 
 namespace crossdesk::ticket {
 
-// 票据路径：直连（aud=crossdesk-host）或 bridge 客户端 join（aud=crossdesk-bridge）。
+// 票据路径：直连（aud=crossdesk-host）、bridge 客户端 join（aud=crossdesk-bridge）
+// 或 bridge host 注册（aud=crossdesk-bridge-host）。
 enum class Mode {
   kDirect = 0,
   kBridge = 1,
+  kBridgeHost = 2,
 };
 
 // 客户端可见的粗粒度错误码（ticket.md §5）。细分原因只进 Result::reason。
@@ -57,16 +60,23 @@ struct Result {
   std::string reason;                     // 服务端日志用的细分原因
   std::string jti, sid, user_id, machine;  // 票据声明（解析到即填充，供日志/审计）
   Mode mode = Mode::kDirect;              // 命中的校验路径
-  // bridge 声明（仅 mode==kBridge 时填充；C1 端到端绑定，bridge-ticket.md §3.1）
+  // bridge 声明（仅 mode==kBridge/kBridgeHost 时填充；C1/C2 端到端绑定，
+  // bridge-ticket.md §3.1/§4.1）
   std::string bridge_sid, bridge_host, worker_id, target_machine, transport;
   std::vector<std::string> perms;
+  // C1 join 上下文转发（§3.4 末）与 C2 注册记录需要的声明。
+  std::string cnf_x;   // base64url Ed25519 公钥（审计/注册元组）
+  int64_t exp = 0;     // 票据 exp（Unix 秒，校验通过后填充）
   bool ok() const { return error == Error::kNone; }
   bool is_bridge() const { return mode == Mode::kBridge; }
+  bool is_bridge_host() const { return mode == Mode::kBridgeHost; }
 };
 
 // 校验票据与 PoP。machine 为 join 的 transmission_id（bridge 模式为
-// rendezvous id）。aud 选择校验路径与 PoP canonical（§10.1）；通过时把 jti
-// 写入进程内去重缓存（TTL = exp）。
+// rendezvous id）；C2 注册（aud=crossdesk-bridge-host）没有外部 join id，
+// 传空串表示"使用票据声明里的 rendezvous"，非空时仍要求逐字节一致。
+// aud 选择校验路径与 PoP canonical（§10.1）；通过时把 jti 写入进程内去重
+// 缓存（TTL = exp）。
 Result Verify(const std::string& token, const std::string& machine,
               const PopProof& proof);
 

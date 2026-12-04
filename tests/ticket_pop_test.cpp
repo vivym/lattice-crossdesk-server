@@ -20,11 +20,14 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -241,6 +244,83 @@ json BridgeClaimsFor(const std::string& jti, int64_t now,
               {"iat", now - 1},
               {"nbf", now - 1},
               {"exp", now + 300}};
+}
+
+// --- bridge C2（bridge-ticket.md §4/§10.1）：host 注册票 ---
+
+json BridgeHostClaimsFor(const std::string& jti, int64_t now,
+                         const Pkey& worker_key) {
+  return json{{"iss", "https://issuer.test"},
+              {"aud", "crossdesk-bridge-host"},
+              {"sub", std::string("bridge:") + kBridgeHost},
+              {"sid", "sid-123"},
+              {"bridge_sid", kBridgeSid},
+              {"bridge_host", kBridgeHost},
+              {"worker_id", kBridgeWorker},
+              {"machine", kBridgeRendezvous},
+              {"target_machine", kBridgeTarget},
+              {"jti", jti},
+              {"cnf", CnfJwk(worker_key)},
+              {"iat", now - 1},
+              {"nbf", now - 1},
+              {"exp", now + 60}};
+}
+
+// 契约 §1.2 冻结的 ID 形状生成器（并发测试要一批互不相同的合法 id）。
+std::string MakeRendezvousId(uint64_t seed) {
+  static constexpr char kAlphabet[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  uint64_t value = seed * 0x9E3779B97F4A7C15ULL + 0x5DEECE66DULL;
+  std::string out = "brg-";
+  for (int i = 0; i < 22; ++i) {
+    out.push_back(kAlphabet[value & 63u]);
+    value = (value >> 6) | (value << 58);
+  }
+  return out;
+}
+
+std::string MakeBridgeHostId(uint64_t seed) {
+  std::string out = "bh-";
+  for (int i = 15; i >= 0; --i) {
+    const unsigned nibble = static_cast<unsigned>((seed >> (i * 4)) & 0xFu);
+    out.push_back(static_cast<char>(nibble < 10 ? '0' + nibble : 'a' + nibble - 10));
+  }
+  return out;
+}
+
+std::string MakeBridgeSid(uint64_t seed) {
+  // bs- + UUIDv4（版本位 4、variant 位 8）。
+  char buffer[64];
+  const unsigned a = static_cast<unsigned>((seed >> 32) & 0xFFFFFFFFu);
+  const unsigned b = static_cast<unsigned>((seed >> 16) & 0xFFFFu);
+  const unsigned c = static_cast<unsigned>(seed & 0xFFFFu);
+  std::snprintf(buffer, sizeof(buffer),
+                "bs-%08x-%04x-4%03x-8%03x-%012llx", a, b, c & 0xFFFu, c & 0xFFFu,
+                static_cast<unsigned long long>(seed * 0x9E3779B97F4A7C15ULL) &
+                    0xFFFFFFFFFFFFULL);
+  return buffer;
+}
+
+std::string MakeWorkerId(uint64_t seed) {
+  char buffer[16];
+  std::snprintf(buffer, sizeof(buffer), "w-%08llx",
+                static_cast<unsigned long long>(seed & 0xFFFFFFFFu));
+  return buffer;
+}
+
+crossdesk::bridge::Registration RegistrationFromResult(
+    const crossdesk::ticket::Result& result) {
+  crossdesk::bridge::Registration registration;
+  registration.rendezvous = result.machine;
+  registration.bridge_host = result.bridge_host;
+  registration.bridge_sid = result.bridge_sid;
+  registration.sid = result.sid;
+  registration.target_machine = result.target_machine;
+  registration.worker_id = result.worker_id;
+  registration.cnf_x = result.cnf_x;
+  registration.c2_jti = result.jti;
+  registration.expires_at = result.exp;
+  return registration;
 }
 
 // 把 base64url 字符串（JWT 的某一段，或独立的 cnf_sig）中间改一个字符，
@@ -739,6 +819,335 @@ int main() {
     invalid.target_machine = "not-numeric";
     Expect(registry.Register(invalid, now).error == RegisterError::kInvalidArgument,
            "invalid registration payload is rejected");
+  }
+
+  // 17. bridge C2：aud=crossdesk-bridge-host + v2 canonical（§4.1/§10.1）。
+  {
+    const int64_t now = NowSeconds();
+    const Pkey worker_key = MakeEd25519Key();
+    Expect(worker_key != nullptr, "generate C2 worker Ed25519 session key");
+    const auto host_claims = [&](const std::string& jti_value) {
+      return BridgeHostClaimsFor(jti_value, now, worker_key);
+    };
+    const auto host_proof = [&](const std::string& jti_value) {
+      return MakeBridgeProof(worker_key, jti_value, now);
+    };
+    const auto verify_host = [&](const std::string& token,
+                                 const std::string& machine,
+                                 const std::string& jti_value) {
+      return crossdesk::ticket::Verify(token, machine, host_proof(jti_value));
+    };
+
+    // 正向：C2 注册报文没有 join 的 transmission id，machine 传空表示用票据声明。
+    const std::string jti = NextJti();
+    const Result result = verify_host(MakeJwt(host_claims(jti), rsa), "", jti);
+    Expect(result.ok(),
+           "valid C2 bridge host ticket and v2 PoP are accepted without a "
+           "join machine");
+    Expect(result.mode == crossdesk::ticket::Mode::kBridgeHost,
+           "C2 result mode is kBridgeHost");
+    Expect(result.is_bridge_host(), "C2 result is on the bridge host path");
+    Expect(!result.is_bridge(), "C2 result is not a client join ticket");
+    Expect(result.machine == kBridgeRendezvous,
+           "C2 result carries the rendezvous machine id");
+    Expect(result.bridge_sid == kBridgeSid, "C2 result carries bridge_sid");
+    Expect(result.bridge_host == kBridgeHost, "C2 result carries bridge_host");
+    Expect(result.worker_id == kBridgeWorker, "C2 result carries worker_id");
+    Expect(result.target_machine == kBridgeTarget,
+           "C2 result carries target_machine");
+    Expect(result.user_id == std::string("bridge:") + kBridgeHost,
+           "C2 result carries the privileged bridge subject");
+    Expect(result.sid == "sid-123", "C2 result carries sid for the registry");
+    Expect(result.exp == now + 60, "C2 result carries exp for the registry");
+    Expect(result.cnf_x == B64UrlEncode(RawPublicKey(worker_key)),
+           "C2 result carries the worker cnf.x for the registration tuple");
+
+    const std::string matching_jti = NextJti();
+    Expect(verify_host(MakeJwt(host_claims(matching_jti), rsa),
+                       kBridgeRendezvous, matching_jti)
+               .ok(),
+           "C2 with a matching expected machine is accepted");
+    const std::string wrong_machine_jti = NextJti();
+    ExpectError(verify_host(MakeJwt(host_claims(wrong_machine_jti), rsa),
+                            "brg-1111111111111111111111", wrong_machine_jti),
+                Error::kTicketInvalid,
+                "C2 with a different expected machine is rejected");
+
+    // C1 是 join 票：注册路径（空 machine）必须拒绝，不能拿来注册。
+    const std::string c1_jti = NextJti();
+    ExpectError(crossdesk::ticket::Verify(
+                    MakeJwt(BridgeClaimsFor(c1_jti, now, client), rsa), "",
+                    MakeBridgeProof(client, c1_jti, now)),
+                Error::kTicketInvalid,
+                "C1 ticket with an empty join machine is rejected");
+
+    // C2 用 v1 canonical 签名 → CNF_BAD_SIG（domain separation）。
+    const std::string canon_jti = NextJti();
+    PopProof v1_proof;
+    v1_proof.cnf_ts = now;
+    v1_proof.cnf_sig = B64UrlEncode(
+        SignEd25519(worker_key, Canonical(canon_jti, kBridgeRendezvous, now)));
+    ExpectError(crossdesk::ticket::Verify(MakeJwt(host_claims(canon_jti), rsa),
+                                          "", v1_proof),
+                Error::kCnfBadSig,
+                "v1 canonical signature on a C2 ticket is CNF_BAD_SIG");
+
+    // sub 不是 bridge 特权主体 / 与 bridge_host 声明不一致。
+    {
+      const std::string user_sub_jti = NextJti();
+      json claims = host_claims(user_sub_jti);
+      claims["sub"] = "user-123";
+      ExpectError(verify_host(MakeJwt(claims, rsa), "", user_sub_jti),
+                  Error::kTicketInvalid,
+                  "C2 without a privileged bridge subject is rejected");
+      json mismatch = host_claims(NextJti());
+      mismatch["sub"] = std::string("bridge:") + "bh-0123456789abcdef";
+      const std::string mismatch_jti =
+          mismatch["jti"].get<std::string>();
+      ExpectError(verify_host(MakeJwt(mismatch, rsa), "", mismatch_jti),
+                  Error::kTicketInvalid,
+                  "C2 subject that does not match bridge_host is rejected");
+    }
+    // machine 不是 rendezvous。
+    {
+      json non_rendezvous = host_claims(NextJti());
+      non_rendezvous["machine"] = "456064246";
+      const std::string machine_jti = non_rendezvous["jti"].get<std::string>();
+      ExpectError(verify_host(MakeJwt(non_rendezvous, rsa), "", machine_jti),
+                  Error::kTicketInvalid,
+                  "C2 machine must be a rendezvous id");
+    }
+    // 缺冻结声明。
+    for (const char* field :
+         {"bridge_sid", "bridge_host", "worker_id", "target_machine", "sid"}) {
+      const std::string field_jti = NextJti();
+      json broken = host_claims(field_jti);
+      broken.erase(field);
+      ExpectError(verify_host(MakeJwt(broken, rsa), "", field_jti),
+                  Error::kTicketInvalid,
+                  std::string("C2 without ") + field + " is rejected");
+    }
+    // 过期 / 期限超策略。
+    {
+      json expired = host_claims(NextJti());
+      expired["exp"] = now - 3600;
+      const std::string expired_jti = expired["jti"].get<std::string>();
+      ExpectError(verify_host(MakeJwt(expired, rsa), "", expired_jti),
+                  Error::kTicketInvalid, "expired C2 is rejected");
+      json too_long = host_claims(NextJti());
+      too_long["exp"] = now + 2 * 86400;
+      const std::string long_jti = too_long["jti"].get<std::string>();
+      ExpectError(verify_host(MakeJwt(too_long, rsa), "", long_jti),
+                  Error::kTicketInvalid,
+                  "C2 lifetime beyond policy is rejected");
+    }
+    // 同一个 C2 jti 不能复用（一次性注册动作）。
+    {
+      const std::string replay_jti = NextJti();
+      const std::string replay_ticket = MakeJwt(host_claims(replay_jti), rsa);
+      Expect(verify_host(replay_ticket, "", replay_jti).ok(),
+             "first C2 registration with a fresh jti is accepted");
+      ExpectError(verify_host(replay_ticket, "", replay_jti),
+                  Error::kTicketReplay, "replayed C2 jti is rejected");
+    }
+  }
+
+  // 18. C2 验签 → 注册表 → C1 join 校验：注册/注销/超时/并发（§3.4 #4/#11/#12）。
+  {
+    using crossdesk::bridge::JoinCheck;
+    using crossdesk::bridge::RegisterError;
+    using crossdesk::bridge::Registration;
+    using crossdesk::bridge::RegisterResult;
+    using crossdesk::bridge::RendezvousRegistry;
+    const int64_t now = NowSeconds();
+    RendezvousRegistry& registry = RendezvousRegistry::Instance();
+    Expect(registry.Size() == 0, "registry starts empty");
+    const Pkey worker_key = MakeEd25519Key();
+    const auto c2_verify = [&](const std::string& jti_value) {
+      return crossdesk::ticket::Verify(
+          MakeJwt(BridgeHostClaimsFor(jti_value, now, worker_key), rsa), "",
+          MakeBridgeProof(worker_key, jti_value, now));
+    };
+
+    // 注册：C2 验签结果直接映射为注册元组（与信令层接线一致）。
+    const std::string c2_jti = NextJti();
+    const Result c2 = c2_verify(c2_jti);
+    Expect(c2.ok(), "C2 registration ticket verifies");
+    const Registration registration = RegistrationFromResult(c2);
+    const RegisterResult registered = registry.Register(registration, now);
+    Expect(registered.ok(), "verified C2 registers the rendezvous");
+    Expect(registered.expires_at > now,
+           "register result carries the retention deadline");
+    Expect(registry.Size() == 1, "one rendezvous is registered");
+    Expect(registry.CheckJoin(kBridgeRendezvous, kBridgeSid, kBridgeHost,
+                              "sid-123", kBridgeTarget, now) == JoinCheck::kOk,
+           "matching C1 tuple passes after C2 registration");
+
+    // C1 验签通过但 rendezvous 未注册：服务端必须拒绝（§3.4 #4）。
+    const std::string other_rendezvous = MakeRendezvousId(42);
+    json other_claims = BridgeClaimsFor(NextJti(), now, client);
+    other_claims["machine"] = other_rendezvous;
+    const std::string other_jti = other_claims["jti"].get<std::string>();
+    PopProof other_proof;
+    other_proof.cnf_ts = now;
+    other_proof.cnf_sig = B64UrlEncode(SignEd25519(
+        client, BridgeCanonical(other_jti, other_rendezvous, kBridgeSid,
+                                kBridgeTarget, now)));
+    const Result other_c1 = crossdesk::ticket::Verify(
+        MakeJwt(other_claims, rsa), other_rendezvous, other_proof);
+    Expect(other_c1.ok(),
+           "C1 for an unregistered rendezvous still verifies (server check "
+           "must reject it)");
+    Expect(registry.CheckJoin(other_rendezvous, other_c1.bridge_sid,
+                              other_c1.bridge_host, other_c1.sid,
+                              other_c1.target_machine,
+                              now) == JoinCheck::kNotRegistered,
+           "C1 for an unregistered rendezvous is rejected as not registered");
+    Expect(std::string(crossdesk::bridge::JoinCheckCode(
+               JoinCheck::kNotRegistered)) == "BRIDGE_SESSION_MISMATCH",
+           "not-registered maps to a stable server-side error code");
+
+    // 元组不一致（§3.4 #11/#12）。
+    Expect(registry.CheckJoin(kBridgeRendezvous, kBridgeSid, kBridgeHost,
+                              "sid-123", "999999999",
+                              now) == JoinCheck::kTargetMismatch,
+           "C1 target_machine mismatch is rejected");
+    Expect(registry.CheckJoin(kBridgeRendezvous, kBridgeSid, kBridgeHost,
+                              "sid-other", kBridgeTarget,
+                              now) == JoinCheck::kSessionMismatch,
+           "C1 sid mismatch is rejected");
+    Expect(registry.CheckJoin(kBridgeRendezvous, kBridgeSid, "bh-0000000000000000",
+                              "sid-123", kBridgeTarget,
+                              now) == JoinCheck::kHostMismatch,
+           "C1 bridge_host mismatch is rejected");
+
+    // C2 jti 一次性：同一 jti 即使换 rendezvous 也不能注册。
+    {
+      Registration replay = registration;
+      replay.rendezvous = MakeRendezvousId(7);
+      Expect(registry.Register(replay, now).error == RegisterError::kReplay,
+             "replayed C2 jti is rejected across rendezvous");
+    }
+    // 注销：注销后该 rendezvous 的 C1 join 必须被拒。
+    Expect(registry.Unregister(kBridgeRendezvous, kBridgeHost),
+           "the registering host can unregister");
+    Expect(registry.CheckJoin(kBridgeRendezvous, kBridgeSid, kBridgeHost,
+                              "sid-123", kBridgeTarget,
+                              now) == JoinCheck::kNotRegistered,
+           "unregister removes the C1 registration");
+    // 新 C2 票可重新注册（重连/重试语义）。
+    const Result re_c2 = c2_verify(NextJti());
+    Expect(re_c2.ok(), "a re-registration C2 ticket verifies");
+    Expect(registry.Register(RegistrationFromResult(re_c2), now).ok(),
+           "the same rendezvous can be re-registered with a new C2 jti");
+    // 超时清理：注册记录与会话同寿，防御性保留上限到期后被 sweep。
+    Expect(registry.Sweep(now + 86401) >= 1,
+           "sweep removes expired registrations");
+    Expect(registry.Size() == 0, "expired registration is gone");
+    Expect(registry.CheckJoin(kBridgeRendezvous, kBridgeSid, kBridgeHost,
+                              "sid-123", kBridgeTarget,
+                              now + 86402) == JoinCheck::kNotRegistered,
+           "expired registration no longer validates C1 joins");
+
+    // 并发：不同 rendezvous 同时注册，互不串话；清理后为空。
+    {
+      constexpr int kWorkers = 16;
+      std::vector<Registration> regs;
+      regs.reserve(kWorkers);
+      for (int i = 0; i < kWorkers; ++i) {
+        Registration entry;
+        entry.rendezvous = MakeRendezvousId(1000 + static_cast<uint64_t>(i));
+        entry.bridge_host = MakeBridgeHostId(1000 + static_cast<uint64_t>(i));
+        entry.bridge_sid = MakeBridgeSid(1000 + static_cast<uint64_t>(i));
+        entry.sid = "sid-concurrent-" + std::to_string(i);
+        entry.target_machine = kBridgeTarget;
+        entry.worker_id = MakeWorkerId(1000 + static_cast<uint64_t>(i));
+        entry.cnf_x = B64UrlEncode(RawPublicKey(worker_key));
+        entry.c2_jti = NextJti();
+        entry.expires_at = now + 60;
+        regs.push_back(entry);
+      }
+      std::vector<int> results(kWorkers, -1);
+      std::vector<std::thread> threads;
+      threads.reserve(kWorkers);
+      for (int i = 0; i < kWorkers; ++i) {
+        threads.emplace_back([&registry, &regs, &results, now, i] {
+          results[i] = static_cast<int>(registry.Register(regs[i], now).error);
+        });
+      }
+      for (auto& thread : threads) thread.join();
+      int succeeded = 0;
+      for (const int code : results)
+        succeeded += code == static_cast<int>(RegisterError::kNone);
+      Expect(succeeded == kWorkers,
+             "concurrent registrations of distinct rendezvous all succeed");
+      Expect(registry.Size() == static_cast<size_t>(kWorkers),
+             "concurrency does not lose registrations");
+      for (int i = 0; i < kWorkers; ++i) {
+        Expect(registry.CheckJoin(regs[i].rendezvous, regs[i].bridge_sid,
+                                  regs[i].bridge_host, regs[i].sid,
+                                  regs[i].target_machine,
+                                  now) == JoinCheck::kOk,
+               "each concurrent registration keeps its own C1 tuple");
+        Expect(registry.Unregister(regs[i].rendezvous, regs[i].bridge_host),
+               "concurrent registration can be unregistered");
+      }
+    }
+
+    // 并发：多个 host 抢同一个 rendezvous，一人一主只允许一个成功。
+    {
+      const std::string contested = MakeRendezvousId(9999);
+      constexpr int kContenders = 8;
+      std::vector<Registration> contenders;
+      std::vector<std::string> jtis;
+      contenders.reserve(kContenders);
+      jtis.reserve(kContenders);
+      for (int i = 0; i < kContenders; ++i) {
+        Registration entry;
+        entry.rendezvous = contested;
+        entry.bridge_host = MakeBridgeHostId(5000 + static_cast<uint64_t>(i));
+        entry.bridge_sid = MakeBridgeSid(5000 + static_cast<uint64_t>(i));
+        entry.sid = "sid-contested";
+        entry.target_machine = kBridgeTarget;
+        entry.worker_id = MakeWorkerId(5000 + static_cast<uint64_t>(i));
+        entry.cnf_x = B64UrlEncode(RawPublicKey(worker_key));
+        jtis.push_back(NextJti());
+        entry.c2_jti = jtis.back();
+        entry.expires_at = now + 60;
+        contenders.push_back(entry);
+      }
+      std::vector<int> results(kContenders, -1);
+      std::vector<std::thread> threads;
+      threads.reserve(kContenders);
+      for (int i = 0; i < kContenders; ++i) {
+        threads.emplace_back(
+            [&registry, &contenders, &results, now, i] {
+              results[i] = static_cast<int>(
+                  registry.Register(contenders[i], now).error);
+            });
+      }
+      for (auto& thread : threads) thread.join();
+      int winners = 0;
+      int conflicts = 0;
+      int winner = -1;
+      for (int i = 0; i < kContenders; ++i) {
+        if (results[i] == static_cast<int>(RegisterError::kNone)) {
+          ++winners;
+          winner = i;
+        } else if (results[i] ==
+                   static_cast<int>(RegisterError::kRendezvousConflict)) {
+          ++conflicts;
+        }
+      }
+      Expect(winners == 1, "only one host wins a contended rendezvous");
+      Expect(conflicts == kContenders - 1,
+             "the other hosts see BRIDGE_RENDEZVOUS_CONFLICT");
+      Expect(winner >= 0 &&
+                 registry.Unregister(contested,
+                                     contenders[winner].bridge_host),
+             "the winning host can unregister the contested rendezvous");
+      Expect(registry.Size() == 0, "registry is empty after cleanup");
+    }
   }
 
   std::filesystem::remove_all(temp_dir);

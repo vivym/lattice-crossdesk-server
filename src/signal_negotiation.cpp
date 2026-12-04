@@ -5,14 +5,29 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <utility>
+#include <vector>
 
 #include "log.h"
+#include "bridge_rendezvous.h"
 #include "ticket_verifier.h"
 
 namespace {
+
+int64_t NowUnixSeconds() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+bool SameHandle(const websocketpp::connection_hdl& left,
+                const websocketpp::connection_hdl& right) {
+  return !left.owner_before(right) && !right.owner_before(left);
+}
 
 void SetFailure(json& message, const std::string& code,
                 const std::string& reason) {
@@ -412,6 +427,8 @@ void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
 
 void SignalNegotiation::ForgetSignalingHandle(websocketpp::connection_hdl hdl) {
   receipt_hosts_.erase(hdl);
+  // 连接断开：该连接注册的 bridge rendezvous 与其 host 绑定一起清理（§4.2）。
+  ForgetBridgeSessions(hdl);
 }
 
 bool SignalNegotiation::CompleteLogin(websocketpp::connection_hdl hdl,
@@ -622,6 +639,9 @@ bool SignalNegotiation::leave_transmission(websocketpp::connection_hdl hdl,
   }
 
   if (transmission_manager_->IsHostOfTransmission(user_id, transmission_id)) {
+    // bridge rendezvous：host 离开即会话销毁，注册记录与 host 绑定一起清理
+    // （bridge-ticket.md §4.2）；普通 transmission 上该调用是 no-op。
+    ForgetBridgeSession(transmission_id, user_id);
     transmission_manager_->ReleaseTransmission(transmission_id);
     LOG_INFO("Release transmission [{}] due to host leaves", transmission_id);
   } else if (!transmission_manager_->ReleaseGuestFromTransmission(
@@ -835,8 +855,8 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
           proof.cnf_ts = cnf_ts;
           const auto result =
               crossdesk::ticket::Verify(ticket, transmission_id, proof);
-          return [this, hdl, transmission_id, user_id, request_id, result,
-                  failure]() mutable {
+          return [this, hdl, transmission_id, user_id, request_id, ticket,
+                  cnf_sig, cnf_ts, result, failure]() mutable {
             if (hdl.expired() ||
                 transmission_manager_->GetUserId(hdl) != user_id)
               return;
@@ -852,12 +872,56 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
               send_msg_(hdl, failure);
               return;
             }
+            // C2（aud=crossdesk-bridge-host）是 host 注册票，不是 join 票；
+            // 即使把 rendezvous 当作 transmission_id 传入也必须拒绝。
+            if (result.mode == crossdesk::ticket::Mode::kBridgeHost) {
+              SetFailure(failure, "TICKET_INVALID", "Ticket verification failed");
+              LOG_WARN(
+                  "join_transmission rejected: bridge host registration ticket "
+                  "cannot be used to join transmission={} user={} jti={}",
+                  transmission_id, user_id, result.jti);
+              send_msg_(hdl, failure);
+              return;
+            }
+            // bridge-ticket §3.4 #4/#11/#12：C1 必须命中一个仍有效的
+            // host 注册，且 bridge_sid/bridge_host/sid/target_machine 与注册
+            // 元组逐项一致（先验一轮）。失败对客户端统一 TICKET_INVALID。
+            if (result.is_bridge()) {
+              const auto check = crossdesk::bridge::RendezvousRegistry::Instance()
+                                     .CheckJoin(transmission_id,
+                                                result.bridge_sid,
+                                                result.bridge_host, result.sid,
+                                                result.target_machine,
+                                                NowUnixSeconds());
+              if (check != crossdesk::bridge::JoinCheck::kOk) {
+                SetFailure(failure, "TICKET_INVALID",
+                           "Ticket verification failed");
+                LOG_WARN(
+                    "join_transmission rejected: bridge rendezvous check "
+                    "failed transmission={} user={} server_code={} jti={} "
+                    "bridge_sid={} bridge_host={} target_machine={}",
+                    transmission_id, user_id,
+                    crossdesk::bridge::JoinCheckCode(check), result.jti,
+                    result.bridge_sid, result.bridge_host,
+                    result.target_machine);
+                send_msg_(hdl, failure);
+                return;
+              }
+            }
             LOG_INFO(
                 "join_transmission accepted: transmission={} user={} sub={} "
-                "jti={} sid={} machine={}",
+                "jti={} sid={} machine={} bridge={}",
                 transmission_id, user_id, result.user_id, result.jti,
-                result.sid, result.machine);
-            FinishJoin(hdl, transmission_id, user_id, request_id, true, failure);
+                result.sid, result.machine, result.is_bridge());
+            VerifiedJoin verified;
+            if (result.is_bridge()) {
+              verified.ticket = result;
+              verified.raw_ticket = ticket;
+              verified.cnf_sig = cnf_sig;
+              verified.cnf_ts = cnf_ts;
+            }
+            FinishJoin(hdl, transmission_id, user_id, request_id, true,
+                       failure, result.is_bridge() ? &verified : nullptr);
           };
         },
         dispatch);
@@ -889,7 +953,8 @@ void SignalNegotiation::FinishJoin(websocketpp::connection_hdl hdl,
                                    const std::string& transmission_id,
                                    const std::string& user_id,
                                    const std::string& request_id,
-                                   bool ticket_join, json failure) {
+                                   bool ticket_join, json failure,
+                                   const VerifiedJoin* verified) {
   std::string host_id =
       transmission_manager_->GetHostIdOfTransmission(transmission_id);
   websocketpp::connection_hdl host_hdl =
@@ -923,6 +988,26 @@ void SignalNegotiation::FinishJoin(websocketpp::connection_hdl hdl,
                   {"user_id", user_id},
                   {"status", "success"}};
 
+  // bridge-ticket §3.4 末：向 bridge host 转发**已验证**的 join 上下文
+  // （原票 + PoP 证据 + bridge 声明），供 host 做 §3.5 二次绑定校验。只对
+  // C1 路径发送；旧直连/C3 路径的报文与以前逐字节一致（host 忽略未知字段）。
+  if (verified != nullptr && verified->ticket.is_bridge()) {
+    const auto& ticket = verified->ticket;
+    message["bridge"] = true;
+    message["ticket"] = verified->raw_ticket;
+    message["cnf_sig"] = verified->cnf_sig;
+    message["cnf_ts"] = verified->cnf_ts;
+    message["jti"] = ticket.jti;
+    message["sub"] = ticket.user_id;
+    message["sid"] = ticket.sid;
+    message["bridge_sid"] = ticket.bridge_sid;
+    message["bridge_host"] = ticket.bridge_host;
+    message["worker_id"] = ticket.worker_id;
+    message["target_machine"] = ticket.target_machine;
+    message["perms"] = ticket.perms;
+    message["exp"] = ticket.exp;
+  }
+
   deliveries_.erase(key);
   if (!request_id.empty()) {
     const auto id = std::to_string(++delivery_sequence_);
@@ -934,6 +1019,342 @@ void SignalNegotiation::FinishJoin(websocketpp::connection_hdl hdl,
   if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
   AddConnectionIceConfig(message, host_id);
   send_msg_(host_hdl, message);
+}
+
+bool SignalNegotiation::register_bridge_transmission(
+    websocketpp::connection_hdl hdl, const json& j,
+    const std::string& source_address, const CredentialDispatch& dispatch) {
+  json failure = {{"type", "register_bridge_transmission_result"},
+                  {"ok", false}};
+  const std::string user_id = transmission_manager_->GetUserId(hdl);
+  if (hdl.expired() || user_id.empty()) {
+    failure["error_code"] = "NOT_AUTHENTICATED";
+    failure["reason"] = "Not authenticated";
+    send_msg_(hdl, failure);
+    return true;
+  }
+  std::string ticket;
+  if (!GetStringField(j, "ticket", ticket) || ticket.empty()) {
+    failure["error_code"] = "TICKET_REQUIRED";
+    failure["reason"] = "Ticket required";
+    send_msg_(hdl, failure);
+    return true;
+  }
+  // PoP 证据：类型不合法按缺失处理，由 verifier 返回 CNF_MISSING/CNF_STALE。
+  std::string cnf_sig;
+  if (const auto field = j.find("cnf_sig");
+      field != j.end() && field->is_string())
+    cnf_sig = field->get<std::string>();
+  int64_t cnf_ts = 0;
+  if (const auto field = j.find("cnf_ts");
+      field != j.end() && field->is_number_integer())
+    cnf_ts = field->get<int64_t>();
+  // 控制协议（§4.2）没有 rendezvous 字段：machine 从 C2 claims 取。允许
+  // 调用方额外带上 transmission_id 作为期望值，届时必须与 claims 一致。
+  std::string expected_machine;
+  if (j.contains("transmission_id")) {
+    if (!GetStringField(j, "transmission_id", expected_machine) ||
+        expected_machine.empty() || expected_machine.size() > 128) {
+      failure["error_code"] = "TICKET_INVALID";
+      failure["reason"] = "Invalid transmission ID";
+      send_msg_(hdl, failure);
+      return true;
+    }
+  }
+
+  RunCredentialWork(
+      hdl, source_address, failure,
+      [this, hdl, user_id, ticket, cnf_sig, cnf_ts, expected_machine,
+       failure]() -> std::function<void()> {
+        crossdesk::ticket::PopProof proof;
+        proof.cnf_sig = cnf_sig;
+        proof.cnf_ts = cnf_ts;
+        const auto result =
+            crossdesk::ticket::Verify(ticket, expected_machine, proof);
+        return [this, hdl, user_id, result, failure]() mutable {
+          if (hdl.expired() ||
+              transmission_manager_->GetUserId(hdl) != user_id)
+            return;
+          if (!result.ok()) {
+            const char* code = crossdesk::ticket::ErrorCode(result.error);
+            failure["error_code"] = code;
+            failure["reason"] = "Ticket verification failed";
+            LOG_WARN(
+                "register_bridge_transmission rejected: host={} code={} "
+                "reason={} jti={} machine={}",
+                user_id, code, result.reason, result.jti, result.machine);
+            send_msg_(hdl, failure);
+            return;
+          }
+          // 只有 C2（aud=crossdesk-bridge-host）可以注册；C1/直连票 fail closed。
+          if (!result.is_bridge_host()) {
+            failure["error_code"] = "TICKET_INVALID";
+            failure["reason"] = "Ticket verification failed";
+            LOG_WARN(
+                "register_bridge_transmission rejected: not a bridge host "
+                "ticket host={} aud_mode={} jti={}",
+                user_id, static_cast<int>(result.mode), result.jti);
+            send_msg_(hdl, failure);
+            return;
+          }
+          crossdesk::bridge::Registration registration;
+          registration.rendezvous = result.machine;
+          registration.bridge_host = result.bridge_host;
+          registration.bridge_sid = result.bridge_sid;
+          registration.sid = result.sid;
+          registration.target_machine = result.target_machine;
+          registration.worker_id = result.worker_id;
+          registration.cnf_x = result.cnf_x;
+          registration.c2_jti = result.jti;
+          registration.expires_at = result.exp;
+          auto& registry = crossdesk::bridge::RendezvousRegistry::Instance();
+          const int64_t now = NowUnixSeconds();
+          const auto registered = registry.Register(registration, now);
+          if (!registered.ok()) {
+            failure["error_code"] =
+                crossdesk::bridge::RegisterErrorCode(registered.error);
+            failure["reason"] = "Registration rejected";
+            LOG_WARN(
+                "register_bridge_transmission rejected: host={} rendezvous={} "
+                "bridge_host={} bridge_sid={} code={} reason={}",
+                user_id, registration.rendezvous, registration.bridge_host,
+                registration.bridge_sid,
+                crossdesk::bridge::RegisterErrorCode(registered.error),
+                registered.reason);
+            send_msg_(hdl, failure);
+            return;
+          }
+          // host→rendezvous 绑定：join 收尾按 transmission host 找到本连接，
+          // C1 的 guest 也挂到同一个 transmission 上。
+          if (!transmission_manager_->BindHostToTransmission(
+                  user_id, registration.rendezvous) &&
+              transmission_manager_->GetHostIdOfTransmission(
+                  registration.rendezvous) != user_id) {
+            registry.Unregister(registration.rendezvous,
+                                registration.bridge_host);
+            failure["error_code"] = "BRIDGE_RENDEZVOUS_CONFLICT";
+            failure["reason"] = "Registration rejected";
+            LOG_WARN(
+                "register_bridge_transmission rejected: rendezvous binding "
+                "conflict host={} rendezvous={} existing_host={}",
+                user_id, registration.rendezvous,
+                transmission_manager_->GetHostIdOfTransmission(
+                    registration.rendezvous));
+            send_msg_(hdl, failure);
+            return;
+          }
+          TrackBridgeSession(hdl, {registration.rendezvous,
+                                   registration.bridge_host, user_id});
+          json reply = {{"type", "register_bridge_transmission_result"},
+                        {"ok", true},
+                        {"transmission_id", registration.rendezvous},
+                        {"expires_at", registered.expires_at}};
+          LOG_INFO(
+              "bridge transmission registered: rendezvous={} bridge_host={} "
+              "bridge_sid={} worker_id={} target_machine={} sid={} host={} "
+              "jti_prefix={}",
+              registration.rendezvous, registration.bridge_host,
+              registration.bridge_sid, registration.worker_id,
+              registration.target_machine, registration.sid, user_id,
+              registration.c2_jti.substr(0, 8));
+          send_msg_(hdl, reply);
+        };
+      },
+      dispatch);
+  return true;
+}
+
+bool SignalNegotiation::unregister_bridge_transmission(
+    websocketpp::connection_hdl hdl, const json& j) {
+  json reply = {{"type", "unregister_bridge_transmission_result"},
+                {"ok", false}};
+  std::string transmission_id;
+  if (!GetStringField(j, "transmission_id", transmission_id) ||
+      transmission_id.empty() || transmission_id.size() > 128) {
+    reply["error_code"] = "INVALID_ARGUMENT";
+    reply["reason"] = "Missing or invalid transmission ID";
+    send_msg_(hdl, reply);
+    return true;
+  }
+  const std::string user_id = transmission_manager_->GetUserId(hdl);
+  if (hdl.expired() || user_id.empty()) {
+    reply["error_code"] = "NOT_AUTHENTICATED";
+    reply["reason"] = "Not authenticated";
+    send_msg_(hdl, reply);
+    return true;
+  }
+
+  auto& registry = crossdesk::bridge::RendezvousRegistry::Instance();
+  crossdesk::bridge::Registration stored;
+  if (!registry.Lookup(transmission_id, &stored)) {
+    // 幂等：注册记录已由超时/重启清理，仍允许绑定的 host 释放残留绑定。
+    if (transmission_manager_->GetHostIdOfTransmission(transmission_id) ==
+        user_id) {
+      transmission_manager_->ReleaseTransmission(transmission_id);
+      reply["ok"] = true;
+      reply["transmission_id"] = transmission_id;
+      send_msg_(hdl, reply);
+      return true;
+    }
+    reply["error_code"] = "BRIDGE_SESSION_MISMATCH";
+    reply["reason"] = "Rendezvous is not registered";
+    LOG_WARN(
+        "unregister_bridge_transmission rejected: unknown rendezvous={} "
+        "host={}",
+        transmission_id, user_id);
+    send_msg_(hdl, reply);
+    return true;
+  }
+
+  // 只有注册连接或该 rendezvous 的绑定 host 能撤销（防伪造注销抢会话）。
+  bool tracked = false;
+  if (const auto owner = bridge_sessions_.find(hdl);
+      owner != bridge_sessions_.end()) {
+    for (const auto& entry : owner->second) {
+      if (entry.rendezvous == transmission_id) {
+        tracked = true;
+        break;
+      }
+    }
+  }
+  if (!tracked &&
+      !transmission_manager_->IsHostOfTransmission(user_id, transmission_id)) {
+    reply["error_code"] = "BRIDGE_SESSION_MISMATCH";
+    reply["reason"] = "Not the rendezvous owner";
+    LOG_WARN(
+        "unregister_bridge_transmission rejected: unauthorized host={} "
+        "rendezvous={} registered_host={}",
+        user_id, transmission_id, stored.bridge_host);
+    send_msg_(hdl, reply);
+    return true;
+  }
+
+  const std::string bound_host =
+      transmission_manager_->GetHostIdOfTransmission(transmission_id);
+  ForgetBridgeSession(transmission_id,
+                      bound_host.empty() ? user_id : bound_host);
+  reply["ok"] = true;
+  reply["transmission_id"] = transmission_id;
+  LOG_INFO(
+      "bridge transmission unregistered: rendezvous={} bridge_host={} host={}",
+      transmission_id, stored.bridge_host, user_id);
+  send_msg_(hdl, reply);
+  return true;
+}
+
+void SignalNegotiation::TrackBridgeSession(
+    websocketpp::connection_hdl hdl, const BridgeSessionOwner& owner) {
+  // 同一 rendezvous 只跟踪最新注册连接（重连后旧连接不再持有撤销权）。
+  for (auto it = bridge_sessions_.begin(); it != bridge_sessions_.end();) {
+    if (SameHandle(it->first, hdl)) {
+      ++it;
+      continue;
+    }
+    auto& owners = it->second;
+    for (auto entry = owners.begin(); entry != owners.end();) {
+      if (entry->rendezvous == owner.rendezvous)
+        entry = owners.erase(entry);
+      else
+        ++entry;
+    }
+    if (owners.empty())
+      it = bridge_sessions_.erase(it);
+    else
+      ++it;
+  }
+  auto& owners = bridge_sessions_[hdl];
+  for (auto& entry : owners) {
+    if (entry.rendezvous == owner.rendezvous) {
+      entry = owner;
+      return;
+    }
+  }
+  owners.push_back(owner);
+}
+
+void SignalNegotiation::ReleaseBridgeSession(
+    const BridgeSessionOwner& owner) {
+  auto& registry = crossdesk::bridge::RendezvousRegistry::Instance();
+  const bool removed =
+      registry.Unregister(owner.rendezvous, owner.bridge_host);
+  // 会话销毁：该 rendezvous 上未完成的 join 投递一并清理。
+  for (auto it = deliveries_.begin(); it != deliveries_.end();) {
+    if (it->first.first == owner.rendezvous)
+      it = deliveries_.erase(it);
+    else
+      ++it;
+  }
+  // 只释放本 host 绑定的 transmission，避免误伤别的会话。
+  if (transmission_manager_->GetHostIdOfTransmission(owner.rendezvous) ==
+      owner.host_user) {
+    transmission_manager_->ReleaseTransmission(owner.rendezvous);
+  }
+  LOG_INFO(
+      "bridge rendezvous released: rendezvous={} bridge_host={} host={} "
+      "registry_removed={}",
+      owner.rendezvous, owner.bridge_host, owner.host_user, removed);
+}
+
+void SignalNegotiation::ForgetBridgeSessions(
+    websocketpp::connection_hdl hdl) {
+  const auto it = bridge_sessions_.find(hdl);
+  if (it == bridge_sessions_.end()) return;
+  const auto owners = it->second;  // 副本：ReleaseBridgeSession 不修改本表。
+  bridge_sessions_.erase(it);
+  for (const auto& owner : owners) ReleaseBridgeSession(owner);
+}
+
+void SignalNegotiation::ForgetBridgeSession(
+    const std::string& rendezvous, const std::string& host_user) {
+  auto& registry = crossdesk::bridge::RendezvousRegistry::Instance();
+  crossdesk::bridge::Registration stored;
+  if (!registry.Lookup(rendezvous, &stored)) return;
+  const std::string bound_host =
+      transmission_manager_->GetHostIdOfTransmission(rendezvous);
+  if (!host_user.empty() && !bound_host.empty() && bound_host != host_user)
+    return;
+  // 归属跟踪同步移除，避免重复释放。
+  for (auto it = bridge_sessions_.begin(); it != bridge_sessions_.end();) {
+    auto& owners = it->second;
+    for (auto entry = owners.begin(); entry != owners.end();) {
+      if (entry->rendezvous == rendezvous)
+        entry = owners.erase(entry);
+      else
+        ++entry;
+    }
+    if (owners.empty())
+      it = bridge_sessions_.erase(it);
+    else
+      ++it;
+  }
+  ReleaseBridgeSession(
+      {rendezvous, stored.bridge_host,
+       bound_host.empty() ? host_user : bound_host});
+}
+
+void SignalNegotiation::SweepBridgeSessions() {
+  if (bridge_sessions_.empty()) return;
+  auto& registry = crossdesk::bridge::RendezvousRegistry::Instance();
+  // 超时清理：C2 jti 去重窗口与防御性注册保留上限到期即删除记录。
+  registry.Sweep(NowUnixSeconds());
+  for (auto it = bridge_sessions_.begin(); it != bridge_sessions_.end();) {
+    auto& owners = it->second;
+    for (auto entry = owners.begin(); entry != owners.end();) {
+      crossdesk::bridge::Registration stored;
+      const bool live = !it->first.expired() &&
+                        registry.Lookup(entry->rendezvous, &stored);
+      if (live) {
+        ++entry;
+        continue;
+      }
+      ReleaseBridgeSession(*entry);
+      entry = owners.erase(entry);
+    }
+    if (owners.empty())
+      it = bridge_sessions_.erase(it);
+    else
+      ++it;
+  }
 }
 
 bool SignalNegotiation::ConfirmDelivery(const DeliveryKey& key,
@@ -1000,6 +1421,7 @@ void SignalNegotiation::LogDeliveryDiagnostics() {
 void SignalNegotiation::TickJoinDeliveries(
     const std::function<void(websocketpp::connection_hdl)>& probe) {
   using namespace std::chrono;
+  SweepBridgeSessions();
   const auto now = steady_clock::now();
   for (auto it = deliveries_.begin(); it != deliveries_.end();) {
     const auto& [tx, guest] = it->first;
