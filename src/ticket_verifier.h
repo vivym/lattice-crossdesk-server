@@ -1,11 +1,16 @@
-// 桌面票据（JWT）与 PoP（持有性证明）校验。
+// 桌面票据（JWT）与 PoP（持有性证明）校验（含 bridge C1）。
 //
-// 契约：contracts/ticket.md、docs/ticket-pop.md。
+// 契约：contracts/ticket.md、docs/ticket-pop.md；
+// bridge 两跳票据：contracts/bridge-ticket.md §3（C1）、§10（PoP canonical）。
 //   - 票据由控制面用 RS256 签发，信令端只持有公钥
 //     （CROSSDESK_TICKET_PUBKEY_FILE），离线验签；
 //   - 票据 cnf 声明客户端会话的 Ed25519 公钥（OKP JWK）；join 时客户端用
-//     对应私钥对 "lattice-pop-v1\n<jti>\n<machine>\n<cnf_ts>" 签名，本模块验签，
-//     因此只拿到票据（没有私钥）无法使用；
+//     对应私钥对 canonical 签名，本模块验签，因此只拿到票据（没有私钥）无法使用；
+//   - **PoP canonical 按 aud 选择**（bridge-ticket.md §10.1）：
+//       aud=crossdesk-host    → "lattice-pop-v1"（v1，直连/C3，旧行为不变）
+//       aud=crossdesk-bridge  → "lattice-pop-bridge-v1"（v2，C1：jti/machine/
+//                               bridge_sid/target_machine/cnf_ts，端到端绑定）
+//     用错 canonical 必然验签失败（向量 v1-canonical-confusion）；
 //   - jti 去重是进程内 TTL 缓存：只做重复提交去重，不是安全边界，重启丢失
 //     不影响安全性（ticket.md §6）。
 //
@@ -17,8 +22,15 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace crossdesk::ticket {
+
+// 票据路径：直连（aud=crossdesk-host）或 bridge 客户端 join（aud=crossdesk-bridge）。
+enum class Mode {
+  kDirect = 0,
+  kBridge = 1,
+};
 
 // 客户端可见的粗粒度错误码（ticket.md §5）。细分原因只进 Result::reason。
 enum class Error {
@@ -44,13 +56,26 @@ struct Result {
   Error error = Error::kNone;
   std::string reason;                     // 服务端日志用的细分原因
   std::string jti, sid, user_id, machine;  // 票据声明（解析到即填充，供日志/审计）
+  Mode mode = Mode::kDirect;              // 命中的校验路径
+  // bridge 声明（仅 mode==kBridge 时填充；C1 端到端绑定，bridge-ticket.md §3.1）
+  std::string bridge_sid, bridge_host, worker_id, target_machine, transport;
+  std::vector<std::string> perms;
   bool ok() const { return error == Error::kNone; }
+  bool is_bridge() const { return mode == Mode::kBridge; }
 };
 
-// 校验票据与 PoP。machine 为 join 的 transmission_id。
-// 通过时把 jti 写入进程内去重缓存（TTL = exp）。
+// 校验票据与 PoP。machine 为 join 的 transmission_id（bridge 模式为
+// rendezvous id）。aud 选择校验路径与 PoP canonical（§10.1）；通过时把 jti
+// 写入进程内去重缓存（TTL = exp）。
 Result Verify(const std::string& token, const std::string& machine,
               const PopProof& proof);
+
+// PoP canonical 字符串（导出给测试向量与 supervisor 复用；§3.6/§10.2）。
+std::string PopCanonicalV1(const std::string& jti, const std::string& machine,
+                           int64_t cnf_ts);
+std::string PopCanonicalV2(const std::string& jti, const std::string& machine,
+                           const std::string& bridge_sid,
+                           const std::string& target_machine, int64_t cnf_ts);
 
 // 仅判断凭证形状是否像 JWT（用于日志/旧客户端识别），不做任何校验。
 bool LooksLikeTicket(const std::string& credential);

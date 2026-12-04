@@ -12,7 +12,7 @@ BUILD_DIR := build
 OPENSSL_CFLAGS := $(shell pkg-config --cflags openssl 2>/dev/null)
 OPENSSL_LIBS := $(shell pkg-config --libs openssl 2>/dev/null || echo -lcrypto)
 INCLUDES := -I. -I../src -Ithirdparty $(OPENSSL_CFLAGS)
-SOURCES := ticket_pop_test.cpp ../src/ticket_verifier.cpp
+SOURCES := ticket_pop_test.cpp ../src/ticket_verifier.cpp ../src/bridge_rendezvous.cpp
 BINARY := $(BUILD_DIR)/ticket_pop_test
 
 .PHONY: check clean

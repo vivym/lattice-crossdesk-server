@@ -1,5 +1,7 @@
 #include "ticket_verifier.h"
 
+#include "bridge_rendezvous.h"
+
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -304,6 +306,19 @@ bool LooksLikeTicket(const std::string& credential) {
          credential.find('.') != std::string::npos;
 }
 
+std::string PopCanonicalV1(const std::string& jti, const std::string& machine,
+                           int64_t cnf_ts) {
+  return "lattice-pop-v1\n" + jti + "\n" + machine + "\n" +
+         std::to_string(cnf_ts);
+}
+
+std::string PopCanonicalV2(const std::string& jti, const std::string& machine,
+                           const std::string& bridge_sid,
+                           const std::string& target_machine, int64_t cnf_ts) {
+  return "lattice-pop-bridge-v1\n" + jti + "\n" + machine + "\n" + bridge_sid +
+         "\n" + target_machine + "\n" + std::to_string(cnf_ts);
+}
+
 Result Verify(const std::string& token, const std::string& machine,
               const PopProof& proof) {
   Result result;
@@ -367,11 +382,20 @@ Result Verify(const std::string& token, const std::string& machine,
     return fail(Error::kTicketInvalid, "bad payload json");
   }
 
-  // 契约 §5 第 3、4 步：aud / machine。
+  // 契约 §5 第 3 步 + bridge-ticket §3.4 #3：aud 选择校验路径。
   const std::string expected_aud = Env("CROSSDESK_TICKET_AUD", "crossdesk-host");
+  const std::string bridge_aud =
+      Env("CROSSDESK_BRIDGE_TICKET_AUD", "crossdesk-bridge");
   std::string aud;
-  if (!ClaimString(claims, "aud", kMaxClaimBytes, &aud) || aud != expected_aud)
+  if (!ClaimString(claims, "aud", kMaxClaimBytes, &aud))
+    return fail(Error::kTicketInvalid, "missing aud claim");
+  if (aud == expected_aud) {
+    result.mode = Mode::kDirect;
+  } else if (!bridge_aud.empty() && aud == bridge_aud) {
+    result.mode = Mode::kBridge;
+  } else {
     return fail(Error::kTicketInvalid, "unexpected aud");
+  }
   const std::string expected_iss = Env("CROSSDESK_TICKET_ISSUER");
   if (!expected_iss.empty()) {
     std::string iss;
@@ -380,7 +404,13 @@ Result Verify(const std::string& token, const std::string& machine,
   }
   if (!ClaimString(claims, "machine", kMaxMachineBytes, &result.machine))
     return fail(Error::kTicketInvalid, "missing machine claim");
+  // 契约 §5 第 4 步：machine == join 的 transmission id。
   if (result.machine != machine) return fail(Error::kTicketInvalid, "machine mismatch");
+  // bridge-ticket §3.1：C1 的 machine 必须是 rendezvous（`brg-`），防止直连票
+  // 混入 bridge 路径。
+  if (result.mode == Mode::kBridge &&
+      !crossdesk::bridge::IsRendezvousId(result.machine))
+    return fail(Error::kTicketInvalid, "bridge ticket machine is not a rendezvous id");
   if (!ClaimString(claims, "jti", kMaxJtiBytes, &result.jti))
     return fail(Error::kTicketInvalid, "missing jti claim");
   // sid/sub 只用于日志与审计，缺失不拒绝（契约要求的校验项里没有它们）。
@@ -415,6 +445,54 @@ Result Verify(const std::string& token, const std::string& machine,
       client_public_key.size() != kEd25519PublicKeyBytes)
     return fail(Error::kCnfMissing, "cnf x is not a 32-byte Ed25519 key");
 
+  // bridge-ticket §3.1/§3.4 #11：bridge 声明是冻结 schema，缺失/形状错误
+  // 一律 TICKET_INVALID（消费方不猜测）。
+  if (result.mode == Mode::kBridge) {
+    if (!ClaimString(claims, "bridge_sid", kMaxClaimBytes, &result.bridge_sid) ||
+        !crossdesk::bridge::IsBridgeSid(result.bridge_sid))
+      return fail(Error::kTicketInvalid, "missing/invalid bridge_sid");
+    if (!ClaimString(claims, "bridge_host", kMaxClaimBytes, &result.bridge_host) ||
+        !crossdesk::bridge::IsBridgeHostId(result.bridge_host))
+      return fail(Error::kTicketInvalid, "missing/invalid bridge_host");
+    if (!ClaimString(claims, "worker_id", kMaxClaimBytes, &result.worker_id) ||
+        !crossdesk::bridge::IsWorkerId(result.worker_id))
+      return fail(Error::kTicketInvalid, "missing/invalid worker_id");
+    if (!ClaimString(claims, "target_machine", kMaxClaimBytes,
+                     &result.target_machine) ||
+        !crossdesk::bridge::IsTargetMachineId(result.target_machine))
+      return fail(Error::kTicketInvalid, "missing/invalid target_machine");
+    // C1 的 sub 是用户（永不是 `bridge:` 特权主体，§3.1）。
+    if (!result.user_id.empty() &&
+        result.user_id.rfind("bridge:", 0) == 0)
+      return fail(Error::kTicketInvalid, "bridge ticket has a bridge subject");
+    // transport 是辅助声明（非安全判据），只校验形状。
+    if (const auto transport = claims.find("transport");
+        transport != claims.end()) {
+      if (!transport->is_string() ||
+          transport->get_ref<const std::string&>().size() > kMaxClaimBytes)
+        return fail(Error::kTicketInvalid, "invalid transport claim");
+      result.transport = transport->get_ref<const std::string&>();
+    }
+    // perms：至少含 view；只接受冻结的 view/input（未知权限 fail closed）。
+    const auto perms = claims.find("perms");
+    if (perms == claims.end() || !perms->is_array() || perms->empty() ||
+        perms->size() > 8)
+      return fail(Error::kTicketInvalid, "missing/invalid perms claim");
+    bool has_view = false;
+    for (const auto& perm : *perms) {
+      if (!perm.is_string()) return fail(Error::kTicketInvalid, "invalid perm");
+      const std::string& value = perm.get_ref<const std::string&>();
+      if (value == "view") {
+        has_view = true;
+      } else if (value != "input") {
+        return fail(Error::kTicketInvalid, "unknown perm");
+      }
+      result.perms.push_back(value);
+    }
+    if (!has_view)
+      return fail(Error::kTicketInvalid, "perms must contain \"view\"");
+  }
+
   // 契约 §5 第 7、8 步：cnf_ts 时间窗 + 用 cnf.x 验 cnf_sig。
   if (proof.cnf_sig.empty()) return fail(Error::kCnfMissing, "missing cnf_sig");
   if (proof.cnf_ts <= 0) return fail(Error::kCnfMissing, "missing cnf_ts");
@@ -425,9 +503,12 @@ Result Verify(const std::string& token, const std::string& machine,
   if (!DecodeBase64Url(proof.cnf_sig, kMaxCnfSigBytes, &client_signature) ||
       client_signature.size() != kEd25519SignatureBytes)
     return fail(Error::kCnfBadSig, "malformed cnf_sig");
-  const std::string canonical = "lattice-pop-v1\n" + result.jti + "\n" +
-                                result.machine + "\n" +
-                                std::to_string(proof.cnf_ts);
+  // §10.1：按 aud 选择 canonical（bridge=C1 用 v2；直连/C3 用 v1）。
+  const std::string canonical =
+      result.mode == Mode::kBridge
+          ? PopCanonicalV2(result.jti, result.machine, result.bridge_sid,
+                           result.target_machine, proof.cnf_ts)
+          : PopCanonicalV1(result.jti, result.machine, proof.cnf_ts);
   if (!VerifyEd25519(client_public_key, client_signature, canonical))
     return fail(Error::kCnfBadSig, "cnf_sig verification failed");
 
